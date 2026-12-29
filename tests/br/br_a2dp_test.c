@@ -74,6 +74,9 @@ typedef struct {
     int aac_first;     /* SEID 1 is an AAC endpoint (the source must move on to SEID 2) */
     int key_counter;   /* answers key size 16 with its own proposal */
     int suspend_once;  /* suspends the stream once it started; then expects the source's START */
+    int ssp_skip;      /* pairing out of order: leaves out its public key (1), the confirm (2) or the number (3), sends its
+                        * key again after the confirm (4), or the last part of its key twice (5) */
+    int ssp_refused;   /* the source's refusal: opcode << 8 | error code */
     int key_size, caps_asked[3], suspended, starts, get_config_ok, suspends, avrcp_changed;
     int sdp_check;     /* looks up the source's SDP record first (24-byte chunks: continuation) */
     uint16_t sdp_src_cid;
@@ -142,6 +145,22 @@ static void s_send_key_chunk(sink_t* s)
     memcpy(c, pk + 16 * s->chunk, 16);
     s_lmp(s, 62, 1, c, 16);
     ++s->chunk;
+}
+static void s_confirm(sink_t* s)
+{
+    uint8_t cb[16];
+    br_ssp_f1(s->x, s->peer, 24, s->nb, 0, cb);
+    s_lmp(s, 63, 1, cb, 16);
+}
+static void s_dhkey_check(sink_t* s)
+{
+    static const uint8_t z[16] = {0};
+    const uint8_t iob[3] = {3, 0, 4};
+    uint8_t eb[16];
+    br_ssp_f3(s->dh, 24, s->nb, s->na, z, iob, B, A, eb);
+    s_lmp(s, 65, 1, eb, 16);
+    br_ssp_f2(s->dh, 24, s->na, s->nb, 0x62746C6Bu, A, B, s->key);
+    s->have_key = 1;
 }
 static void s_av_step(sink_t* s)
 {
@@ -304,29 +323,38 @@ static void sink_on(sink_t* s, const msg_t* m)
         do rnd(s->d, 24); while (!br_p192_private_ok(s->d));
         br_p192_public(s->d, s->x, s->y);
         rnd(s->nb, 16);
+        if (s->ssp_skip == 3) memset(s->nb, 0, 16); /* what the source has when no number came */
     } else if (op == 61) { s->peer_len = 0; s_acc(s, tid, 61); }
     else if (op == 62) {
         memcpy(s->peer + s->peer_len, p, 16); s->peer_len += 16; s_acc(s, tid, 62);
         if (s->peer_len == 48) { /* our key now */
             CHECK(br_p192_dhkey(s->d, s->peer, s->peer + 24, s->dh) == 0);
+            if (s->ssp_skip == 1) { /* what the source has when no key came */
+                memset(s->x, 0, 24); memset(s->dh, 0, 24);
+                s_confirm(s);
+                return;
+            }
             const uint8_t h[3] = {1, 1, 48}; s_lmp(s, 61, 1, h, 3); s->chunk = 0;
         }
     } else if (op == 3 && p[0] == 61) s_send_key_chunk(s);
     else if (op == 3 && p[0] == 62) {
         if (s->chunk < 3) s_send_key_chunk(s);
-        else { uint8_t cb[16]; br_ssp_f1(s->x, s->peer, 24, s->nb, 0, cb); s_lmp(s, 63, 1, cb, 16); }
-    } else if (op == 64) { memcpy(s->na, p, 16); s_acc(s, tid, 64); s_lmp(s, 64, 1, s->nb, 16); }
+        else if (s->ssp_skip == 2) s_lmp(s, 64, 1, s->nb, 16);
+        else if (s->ssp_skip == 5) { s->ssp_skip = 0; --s->chunk; s_send_key_chunk(s); }
+        else s_confirm(s);
+    } else if (op == 64) {
+        memcpy(s->na, p, 16); s_acc(s, tid, 64);
+        if (s->ssp_skip == 3) s_dhkey_check(s);
+        else if (s->ssp_skip == 4) { s->ssp_skip = 0; const uint8_t h[3] = {1, 1, 48}; s_lmp(s, 61, 1, h, 3); s->chunk = 0; }
+        else s_lmp(s, 64, 1, s->nb, 16);
+    } else if (op == 4 && p[0] >= 61 && p[0] <= 65) s->ssp_refused = p[0] << 8 | p[1];
     else if (op == 65) {
         static const uint8_t z[16] = {0};
-        uint8_t ea[16], eb[16];
+        uint8_t ea[16];
         br_ssp_f3(s->dh, 24, s->na, s->nb, z, s->iocap_a, A, B, ea);
         CHECK(memcmp(ea, p, 16) == 0);
         s_acc(s, tid, 65);
-        const uint8_t iob[3] = {3, 0, 4};
-        br_ssp_f3(s->dh, 24, s->nb, s->na, z, iob, B, A, eb);
-        s_lmp(s, 65, 1, eb, 16);
-        br_ssp_f2(s->dh, 24, s->na, s->nb, 0x62746C6Bu, A, B, s->key);
-        s->have_key = 1;
+        s_dhkey_check(s);
     } else if (op == 11) { /* au_rand from the source: sink proves itself, then authenticates the source */
         uint8_t sres[4];
         uint8_t k[16];
@@ -372,14 +400,15 @@ static void run(world_t* w, br_a2dp_t* a, sink_t* s, uint32_t ms)
     }
 }
 
-static int g_aac_first, g_key_counter, g_suspend_once, g_sdp; /* options for the next scenario() */
+static int g_aac_first, g_key_counter, g_suspend_once, g_sdp, g_ssp_skip; /* options for the next scenario() */
 static void scenario(int pair, int have_key, const uint8_t* key, int role_switch, int sink_int, int wrong_key,
                      int allow_pairing, world_t* w, sink_t* s, br_a2dp_t* a)
 {
     memset(w, 0, sizeof *w);
     memset(s, 0, sizeof *s);
     s->aac_first = g_aac_first; s->key_counter = g_key_counter; s->suspend_once = g_suspend_once; s->sdp_check = g_sdp;
-    g_aac_first = g_key_counter = g_suspend_once = g_sdp = 0;
+    s->ssp_skip = g_ssp_skip;
+    g_aac_first = g_key_counter = g_suspend_once = g_sdp = g_ssp_skip = 0;
     s->w = w; s->allow_pairing = allow_pairing; s->role_switch = role_switch; s->sink_int = sink_int;
     s->wrong_key = wrong_key;
     br_a2dp_cfg_t cfg;
@@ -468,6 +497,16 @@ void run_a2dp_tests(void)
         CHECK(s.sdp_done && s.sdp_chunks >= 3 && s.sdp_buf[0] == 0x35 && s.sdp_buf[2] == 0x35);
         CHECK(s.sdp_len == 2 + s.sdp_buf[1] && has_src && has_avdtp);
         CHECK(w.ev_streaming == 1 && !w.ev_failed);
+    }
+    /* S9: pairing messages out of order (a step left out, or the key sent again): refused, and no key is made */
+    for (int skip = 1; skip <= 5; ++skip) {
+        static const uint8_t refused[] = {63, 64, 65, 61, 62};
+        g_ssp_skip = skip;
+        scenario(1, 0, NULL, 0, 1, 0, 1, &w, &s, &a);
+        CHECK(!w.ev_paired && !a.cfg.have_key);
+        CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "out of order"));
+        CHECK(s.ssp_refused == (refused[skip - 1] << 8 | 0x24));
+        if (w.ev_paired || !w.ev_failed) fprintf(stderr, "S9 step %d: paired %d failed %d\n", skip, w.ev_paired, w.ev_failed);
     }
     /* media frame */
     scenario(0, 1, key, 0, 1, 0, 0, &w, &s, &a);

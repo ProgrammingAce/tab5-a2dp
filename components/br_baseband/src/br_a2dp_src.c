@@ -945,6 +945,18 @@ static int ssp_on(br_a2dp_t* a, uint8_t op, uint8_t ext, uint8_t tid, const uint
         return 1;
     }
     if (a->ssp_state == SSP_IDLE || a->ssp_state == SSP_PAIRED || a->ssp_state == SSP_FAIL) return 0;
+    /* Each of the sink's pairing messages counts only in the state that waits for it. A sink that skips its public key
+     * would otherwise pair over an all-zero DHKey, and anyone listening could work out the link key. */
+    if (((op == OP_ENCAP_HEADER || op == OP_ENCAP_PAYLOAD) && a->ssp_state != SSP_PEER_KEY) ||
+        (op == OP_SP_CONFIRM && a->ssp_state != SSP_WAIT_CONFIRM) ||
+        (op == OP_SP_NUMBER && a->ssp_state != SSP_WAIT_NUMBER) ||
+        (op == OP_DHKEY_CHECK && a->ssp_state != SSP_WAIT_DHKEY)) {
+        lmp_reject(a, tid, op, 0x24); /* PDU not allowed */
+        a2_log(a, "pairing: op %u out of order (state %d)", op, a->ssp_state);
+        a->ssp_state = SSP_FAIL;
+        fail(a, "pairing: message out of order");
+        return 1;
+    }
     if (op == OP_ACCEPTED && n >= 1 && p[0] == OP_ENCAP_HEADER && a->ssp_state == SSP_KEY_HDR) {
         a->ssp_state = SSP_KEY_PL;
         ssp_send_chunk(a);
