@@ -532,6 +532,7 @@ void feed_log_entry(const uint8_t* e, size_t n) {
     const uint32_t clk = 4u * (slot + 1u) + 2u;
     static br_pkt_t pkt;
     br_status_t rc = BR_ERR_CRC;
+    bool encrypted = false;
     for (int attempt = s->enc_mode ? 0 : 1; attempt < 2 && rc != BR_OK; ++attempt) {
         br_e0_t e0;
         if (attempt == 0) br_e0_init(&e0, s->kc, kOwnAddr, clk);
@@ -543,6 +544,7 @@ void feed_log_entry(const uint8_t* e, size_t n) {
         ctx.e0 = attempt == 0 ? &e0 : nullptr;
         std::memset(&pkt, 0, sizeof pkt);
         rc = br_packet_decode(air, 36 + 8 * 48, &ctx, &pkt);
+        encrypted = attempt == 0;
     }
     if (rc != BR_OK || (pkt.hdr.type != BR_TYPE_DM1 && pkt.hdr.type != BR_TYPE_DH1)) return;
     // Log only protocol metadata: authentication payloads contain secret material.
@@ -550,15 +552,18 @@ void feed_log_entry(const uint8_t* e, size_t n) {
     if (verbose) {
         static int64_t rx_log_at = 0;
         const int64_t now = esp_timer_get_time();
-        if (pkt.llid == 3 || !pkt.pflow || now >= rx_log_at) {
+        const bool unencrypted = s->enc_mode && !encrypted;
+        if (pkt.llid == 3 || !pkt.pflow || unencrypted || now >= rx_log_at) {
             rx_log_at = now + 1000000;
-            std::printf("A2DP RX: slot %lu type %u seq %u ack %u llid %u pflow %u len %u LMP %d\n",
+            std::printf("A2DP RX: slot %lu type %u seq %u ack %u llid %u pflow %u len %u LMP %d%s\n",
                         static_cast<unsigned long>(slot), pkt.hdr.type, pkt.hdr.seqn, pkt.hdr.arqn,
                         pkt.llid, pkt.pflow, static_cast<unsigned>(pkt.len),
-                        pkt.llid == 3 && pkt.len ? pkt.payload[0] >> 1 : -1);
+                        pkt.llid == 3 && pkt.len ? pkt.payload[0] >> 1 : -1,
+                        unencrypted ? " unencrypted" : "");
         }
     }
-    br_a2dp_rx(&s->eng, pkt.llid, pkt.payload, pkt.len);
+    if (encrypted) br_a2dp_rx(&s->eng, pkt.llid, pkt.payload, pkt.len);
+    else br_a2dp_rx_plain(&s->eng, pkt.llid, pkt.payload, pkt.len);
 }
 
 // ---- SBC encoder task -------------------------------------------------------------------------------------------

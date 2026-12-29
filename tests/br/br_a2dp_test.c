@@ -33,6 +33,7 @@ typedef struct {
     queue_t to_sink, to_src;
     uint32_t t;
     int enc_mode, enc_rx_before_start;
+    int enc_from; /* the sink's messages from this one on are encrypted (0 = none) */
     uint8_t kc[16];
     int ev_paired, ev_encrypted, ev_streaming, ev_failed, ev_name, ev_suspended, ev_remote;
     br_a2dp_remote_t remote;
@@ -82,6 +83,9 @@ typedef struct {
     int sdp_len;
     uint8_t key[16];
     int have_key;
+    int enc;           /* what is unencrypted when encryption starts: all it sends from then on (1), only its accept
+                        * (2), its refusal (3), or two requests just before its accept (4) */
+    int early_answers; /* answers to those two */
     /* SSP */
     uint8_t d[24], x[24], y[24], peer[48], dh[24], na[16], nb[16], iocap_a[3];
     int peer_len, chunk;
@@ -173,6 +177,8 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
                 s->sdp_src_cid = (uint16_t)(d[0] | d[1] << 8);
                 const uint8_t c[8] = {d[0], d[1], 0, 0, 1, 2, 0xA0, 0x02};
                 s_sig(s, 0x04, ++s->ident, c, 8);
+            } else if (code == 0x09) {
+                ++s->early_answers;
             } else if (code == 0x04 && d[0] == 0x60) {
                 const uint8_t r[6] = {(uint8_t)s->sdp_src_cid, (uint8_t)(s->sdp_src_cid >> 8), 0, 0, 0, 0};
                 s_sig(s, 0x05, ident, r, 6);
@@ -345,18 +351,23 @@ static void sink_on(sink_t* s, const msg_t* m)
         s_lmp(s, 16, 1, &sz, 1); /* counter-proposal (a new transaction from the peripheral) */
         s->key_size = 10;
     } else if (op == 15 || op == 16) s_acc(s, tid, op);
+    else if (op == 2) ++s->early_answers;
     else if (op == 17) {
         uint8_t kc[16], ks[16];
         br_e3(s->key, p, s->aco, kc);
         br_e0_key_reduce(kc, s->key_size ? s->key_size : 16, ks);
         CHECK(memcmp(ks, s->w->kc, 16) == 0);
         s->w->enc_rx_before_start = s->w->enc_mode == 2;
+        if (s->enc == 3) { const uint8_t r[2] = {17, 0x25}; s_lmp(s, 4, tid, r, 2); return; }
+        if (s->enc == 4) { const uint8_t r[1] = {0}; s_lmp(s, 1, 1, r, 1); s_sig(s, 0x08, ++s->ident, r, 1); } /* name, echo */
+        if (s->enc != 1) s->w->enc_from = s->w->to_src.tail + (s->enc == 2);
         s_acc(s, tid, 17);
         if (s->sdp_check) { const uint8_t c[4] = {0x01, 0, 0x60, 0}; s_sig(s, 0x02, ++s->ident, c, 4); } /* SDP */
         if (s->sink_int) { const uint8_t c[4] = {0x19, 0, 0x70, 0}; s_sig(s, 0x02, ++s->ident, c, 4); }
     }
 }
 
+static int g_enc; /* sink_t.enc for the next scenario() */
 static void run(world_t* w, br_a2dp_t* a, sink_t* s, uint32_t ms)
 {
     for (uint32_t step = 0; step < ms; step += 10) {
@@ -364,7 +375,10 @@ static void run(world_t* w, br_a2dp_t* a, sink_t* s, uint32_t ms)
         for (int k = 0; k < 64; ++k) {
             int moved = 0;
             if (q_pop(&w->to_sink, &m)) { sink_on(s, &m); moved = 1; }
-            if (q_pop(&w->to_src, &m)) { br_a2dp_rx(a, m.llid, m.d, m.n); moved = 1; }
+            if (q_pop(&w->to_src, &m)) {
+                (w->enc_from && w->to_src.head > w->enc_from ? br_a2dp_rx : br_a2dp_rx_plain)(a, m.llid, m.d, m.n);
+                moved = 1;
+            }
             if (!moved) break;
         }
         w->t += 10;
@@ -388,6 +402,8 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
     cfg.pair = (uint8_t)pair;
     if (have_key) { memcpy(cfg.link_key, key, 16); memcpy(s->key, key, 16); cfg.have_key = 1; s->have_key = 1; }
     cfg.max_bitpool = 20;
+    s->enc = g_enc;
+    g_enc = 0;
     const br_a2dp_io_t io = {w, io_send, io_set_enc, io_rand, io_now, io_event};
     br_a2dp_init(a, &cfg, &io);
     br_a2dp_connected(a);
@@ -431,6 +447,29 @@ void run_a2dp_tests(void)
     scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
     CHECK(a.key_size == 10 && w.ev_encrypted == 1 && w.ev_streaming == 1 && !w.ev_failed);
     if (w.ev_failed) fprintf(stderr, "S6 failed: %s\n", w.fail_reason);
+    /* S6b: a device that had the real sink answer au_rand, but has no key itself. It can accept encryption in the clear,
+     * but nothing it sends after that counts: no AVDTP, and no keys over AVCTP */
+    g_enc = 1;
+    scenario(0, 1, key, 0, 1, 0, 0, &w, &s, &a);
+    CHECK(w.enc_mode == 1 && !w.ev_streaming && !a.sig.up);
+    static const uint8_t pause_key[4][14] = {{8, 0, 1, 0, 2, 0x66, 4, 0, 0x17, 0, 0x88, 0},           /* connect */
+                                             {10, 0, 1, 0, 5, 1, 6, 0, 0x44, 0, 0, 0, 0, 0},          /* configured */
+                                             {8, 0, 1, 0, 4, 0x67, 4, 0, 0x44, 0, 0, 0},              /* configure */
+                                             {8, 0, 0x44, 0, 0x30, 0x11, 0x0e, 0, 0x48, 0x7c, 0x46, 0}}; /* pause */
+    for (int i = 0; i < 4; ++i) br_a2dp_rx_plain(&a, 2, pause_key[i], 4u + pause_key[i][0]);
+    CHECK(!a.avctp.used && w.ev_remote == 0);
+    /* S6c: only the accept is in the clear, or rather its first copy, which is the one the C6 logs */
+    g_enc = 2;
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    CHECK(w.ev_encrypted == 1 && w.ev_streaming == 1 && !w.ev_failed);
+    /* S6d: what the sink sent in the clear just before its accept is still answered */
+    g_enc = 4;
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    CHECK(s.early_answers == 2 && w.ev_streaming == 1 && !w.ev_failed);
+    /* S6e: a sink that refuses encryption says so in the clear */
+    g_enc = 3;
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    CHECK(w.ev_failed == 1 && !strcmp(w.fail_reason, "encryption refused") && w.ev_encrypted == 0);
     /* S7: the sink suspends once streaming started: the source answers GET_CONFIGURATION and restarts the stream */
     g_suspend_once = 1;
     scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
@@ -479,8 +518,13 @@ void run_a2dp_tests(void)
     w.to_sink.head = w.to_sink.tail = 0;
     const int suspended = w.ev_suspended, streams = w.ev_streaming;
     const uint8_t avctp_connect[] = {8, 0, 1, 0, 2, 0x66, 4, 0, 0x17, 0, 0x88, 0};
-    br_a2dp_rx(&a, 2, avctp_connect, sizeof avctp_connect);
     msg_t reply;
+    const uint8_t name_req[] = {1 << 1 | 1, 0}, detach[] = {7 << 1 | 1, 0x13};
+    br_a2dp_rx_plain(&a, 2, avctp_connect, sizeof avctp_connect); /* unencrypted: dropped now */
+    br_a2dp_rx_plain(&a, 3, name_req, sizeof name_req);
+    br_a2dp_rx_plain(&a, 3, detach, sizeof detach);
+    CHECK(!q_pop(&w.to_sink, &reply) && !a.avctp.used && br_a2dp_streaming(&a) && !w.ev_failed);
+    br_a2dp_rx(&a, 2, avctp_connect, sizeof avctp_connect);
     CHECK(q_pop(&w.to_sink, &reply) && reply.n == 16);
     CHECK(reply.d[4] == 3 && reply.d[5] == 0x66 && reply.d[8] == 0x44 && reply.d[10] == 0x88 && reply.d[12] == 0);
     CHECK(q_pop(&w.to_sink, &reply) && reply.d[4] == 4 && reply.d[8] == 0x88); /* our configure request */
@@ -490,6 +534,8 @@ void run_a2dp_tests(void)
     br_a2dp_rx(&a, 2, cfg_req, sizeof cfg_req);
     CHECK(q_pop(&w.to_sink, &reply) && reply.d[4] == 5 && reply.d[5] == 0x67 && reply.d[12] == 0);
     uint8_t control[] = {8, 0, 0x44, 0, 0x30, 0x11, 0x0e, 0, 0x48, 0x7c, 0x46, 0}; /* PASS THROUGH pause, pressed */
+    br_a2dp_rx_plain(&a, 2, control, sizeof control);
+    CHECK(w.ev_remote == 0 && !q_pop(&w.to_sink, &reply));
     br_a2dp_rx(&a, 2, control, sizeof control);
     CHECK(w.ev_remote == 1 && w.remote.operation == 0x46 && w.remote.pressed == 1);
     CHECK(q_pop(&w.to_sink, &reply) && reply.n == 12 && reply.d[2] == 0x88);

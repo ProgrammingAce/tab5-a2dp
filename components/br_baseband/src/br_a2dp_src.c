@@ -1150,6 +1150,14 @@ void br_a2dp_rx(br_a2dp_t* a, uint8_t llid, const uint8_t* data, size_t len)
     }
 }
 
+void br_a2dp_rx_plain(br_a2dp_t* a, uint8_t llid, const uint8_t* data, size_t len)
+{
+    /* What the sink sent before it accepted LMP_start_encryption_req still counts. The accept should be encrypted
+     * already (Core Vol 2 Part C 4.2.5.3), but one in the clear is no reason to give up: the C6 only logs the first
+     * good copy of a packet, and the sink may have encrypted the next one. */
+    if (a->auth_state != AU_ENCRYPTED) br_a2dp_rx(a, llid, data, len);
+}
+
 void br_a2dp_poll(br_a2dp_t* a)
 {
     if (a->failed) return;
