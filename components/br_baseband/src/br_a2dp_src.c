@@ -61,6 +61,8 @@ enum { AV_IDLE, AV_DISCOVER, AV_CAPS, AV_CONFIGURE, AV_OPEN, AV_CONFIGURED, AV_N
 #define INT_SEID 1
 #define AVCTP_CID 0x0044
 #define AVCTP_PID_AVRCP 0x110E
+#define ANSWER_MS 60000 /* twice the LMP response timeout (Core Vol 2 Part C 2.4.1), and the least a sink may take after
+                         * it answered an L2CAP request with "pending" (Vol 3 Part A 6.2.2) */
 
 static void a2_log(br_a2dp_t* a, const char* fmt, ...)
 {
@@ -459,6 +461,7 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             a->av_state = signal == SIG_SUSPEND ? AV_CONFIGURED : AV_IDLE;
             a->resuming = 0;
             a->resume_at = 0;  /* the sink paused: stay suspended until it or the application starts the stream */
+            a->had_stream = 1; /* ... however long that takes */
             if (a->l2_state == L2_STREAMING) a->l2_state = L2_SIGNALING;
             if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_SUSPENDED, NULL);
             avrcp_play_changed(a);
@@ -599,6 +602,7 @@ static void l2_progress(br_a2dp_t* a)
     if (a->av_state == AV_STREAMING && a->l2_state != L2_STREAMING && a->media.up) {
         a->l2_state = L2_STREAMING;
         a->resuming = 0;
+        a->had_stream = 1;
         a->stream.media_cid = a->media.dcid;
         a->stream.media_mtu = a->media.peer_mtu;
         a2_log(a, "AVDTP: streaming, media CID 0x%04X MTU %u", a->media.dcid, a->media.peer_mtu);
@@ -1154,6 +1158,19 @@ void br_a2dp_poll(br_a2dp_t* a)
 {
     if (a->failed) return;
     const uint32_t t = now(a);
+    /* Every step needs an answer from the sink. Only a stream that has run, or that the sink closed before that, may
+     * rest, unless we are waiting for an answer again (the application limits its SUSPEND itself). */
+    const uint32_t step = 1u << 16 | (uint32_t)a->ssp_state << 12 | (uint32_t)a->auth_state << 8 |
+                          (uint32_t)a->l2_state << 4 | a->av_state;
+    const int resting = a->had_stream && !a->resuming && (a->av_state == AV_IDLE || a->av_state == AV_CONFIGURED ||
+                                                          a->av_state == AV_STREAMING || a->av_state == AV_SUSPENDING);
+    if (step != a->step || resting) {
+        a->step = step;
+        a->t_step = t;
+    } else if (t - a->t_step > ANSWER_MS) {
+        fail(a, "the sink stopped answering");
+        return;
+    }
     if (a->peer_setup && t - a->t_setup > 1000) {
         if (a->key_ok && a->auth_state == AU_IDLE) auth_start(a);
         else if (!a->key_ok && a->cfg.pair && a->ssp_state == SSP_IDLE) ssp_start(a);
