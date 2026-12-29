@@ -631,11 +631,16 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
                 else a2_log(a, "L2CAP: refused incoming PSM 0x%04X", psm);
                 continue;
             }
+            /* Only SDP is open before encryption (Core Vol 3 Part C 5.2.2.8). Otherwise any device that answers with the
+             * sink's address gets the audio, in the clear. */
+            if (psm != PSM_SDP && a->auth_state != AU_ENCRYPTED) {
+                put16(r, 0); put16(r + 2, scid); put16(r + 4, 0x0003 /* security block */); put16(r + 6, 0);
+                sig(a, 0x03, ident, r, 8);
+                a2_log(a, "L2CAP: refused PSM 0x%04X before encryption", psm);
+                continue;
+            }
             memset(c, 0, sizeof *c);
             c->used = 1; c->incoming = 1; c->scid = mine; c->dcid = scid; c->peer_mtu = 672;
-            if ((c == &a->sig || c == &a->media) && a->l2_state == L2_OFF) {
-                a->l2_state = L2_WAIT_SINK; a->t_l2_start = now(a);
-            }
             if (c == &a->media) a->l2_state = L2_MEDIA_CONNECTING;
             put16(r, mine); put16(r + 2, scid); put16(r + 4, 0); put16(r + 6, 0);
             sig(a, 0x03, ident, r, 8);
