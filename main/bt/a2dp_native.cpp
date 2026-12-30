@@ -506,6 +506,8 @@ void io_event(void*, int ev, const void* arg) {
         if (s->state == State::Streaming) {
             lab("lab page stream 0 0 1 0");
             s->state = State::Connected;
+        } else if (tone_hz && !s->suspend_local) {
+            s->remote_play_pending = true;  // it refused our START: the source goes on if it starts the stream itself
         }
         if (!s->suspend_local) {  // the headset's own SUSPEND: it paused, so pause the source too
             s->sink_paused = true;

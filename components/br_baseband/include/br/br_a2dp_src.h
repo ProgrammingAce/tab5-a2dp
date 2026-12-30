@@ -25,9 +25,10 @@ enum {
     BR_A2DP_EV_STREAMING = 3,  /* arg: const br_a2dp_stream_t* */
     BR_A2DP_EV_FAILED = 4,     /* arg: const char* reason */
     BR_A2DP_EV_DETACHED = 5,   /* arg: const uint8_t* reason code */
-    BR_A2DP_EV_SUSPENDED = 6,  /* arg: NULL (the stream is suspended or closed: by the sink, or by br_a2dp_suspend().
-                                * It stays suspended until the sink starts it or br_a2dp_start() is called; then
-                                * BR_A2DP_EV_STREAMING is reported again) */
+    BR_A2DP_EV_SUSPENDED = 6,  /* arg: NULL (the stream is suspended or closed: by the sink, or by br_a2dp_suspend(),
+                                * or the sink refused to start it. It stays so until the sink starts it or
+                                * br_a2dp_start() is called; then BR_A2DP_EV_STREAMING is reported again. A suspended
+                                * stream that the sink closes isn't reported a second time) */
     BR_A2DP_EV_NAME = 7,       /* arg: const char* (the sink's user-friendly name, UTF-8, read after encryption) */
     BR_A2DP_EV_REMOTE = 8,     /* arg: br_a2dp_remote_t; AVRCP pass-through key event */
 };
@@ -107,9 +108,13 @@ typedef struct br_a2dp {
     br_a2dp_stream_t stream;
     /* sink endpoints from discover (audio sinks not in use), tried in order until one offers SBC */
     uint8_t sep_cand[8], sep_n, sep_i;
-    /* resuming = our START for a suspended stream is out (resume_at: unused, kept for layout) */
+    /* resuming = br_a2dp_start() is starting a suspended stream or setting up a closed one (resume_at: unused, kept for
+     * layout) */
     uint8_t resuming;
     uint32_t resume_at;
+    /* set-ups that the sink cut short, since br_a2dp_start(); its endpoint that may still be configured for a stream that
+     * is gone (0 = none) */
+    uint8_t retries, held_seid;
     uint8_t key_size; /* negotiated encryption key size (16 unless the sink proposes 7..15) */
     /* remote name (LMP_name_req after encryption; 14-byte fragments) */
     uint8_t name_state, name_len;
@@ -140,8 +145,9 @@ int br_a2dp_streaming(const br_a2dp_t* a);
  * Returns 1 if the suspend is on its way (BR_A2DP_EV_SUSPENDED follows), 0 if the stream is not started.
  * Calling it again before the answer sends the command again. */
 int br_a2dp_suspend(br_a2dp_t* a);
-/* AVDTP START for a suspended stream. Returns 1 if started or starting (BR_A2DP_EV_STREAMING follows), 0 if there
- * is no configured, suspended stream. */
+/* AVDTP START for a suspended stream. If the sink has closed it, sets it up again. Returns 1 if started or starting
+ * (BR_A2DP_EV_STREAMING follows, or BR_A2DP_EV_SUSPENDED if the sink refuses), 0 if there was no stream yet or its
+ * SUSPEND is unanswered. */
 int br_a2dp_start(br_a2dp_t* a);
 /* Builds the L2CAP frame for one RTP media packet (12-byte RTP + 1-byte SBC header + frames) into out; returns the
  * frame length (send with llid 2), 0 if not streaming or too long. */
