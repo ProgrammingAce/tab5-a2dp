@@ -2,7 +2,7 @@
 /* A2DP source host engine for the native Classic link: LMP (setup, responder, SSP Just Works P-192 pairing, E1
  * authentication, E0 encryption setup, detach), L2CAP (signaling, two AVDTP channels) and AVDTP/A2DP source
  * signaling (as initiator or acceptor; SBC). Pure C, no I/O: the caller moves packets between this engine and the
- * radio (C6 ACL FIFO) through br_a2dp_io_t and feeds received payloads with br_a2dp_rx().
+ * radio (C6 ACL FIFO) through br_a2dp_io_t and feeds received payloads with br_a2dp_rx() or br_a2dp_rx_plain().
  *
  * Ported from the lab tools that streamed to a Bose speaker (tools/br_lab/lmp.py, l2cap.py, avdtp.py) including
  * the measured conventions: LMP 128-bit values and P-192 coordinates little-endian; f3 IOcap = the LMP order (C SSP
@@ -122,6 +122,9 @@ void br_a2dp_init(br_a2dp_t* a, const br_a2dp_cfg_t* cfg, const br_a2dp_io_t* io
 void br_a2dp_connected(br_a2dp_t* a);
 /* One verified, decrypted payload from the peripheral: llid 3 = LMP PDU, 1/2 = L2CAP fragment. */
 void br_a2dp_rx(br_a2dp_t* a, uint8_t llid, const uint8_t* data, size_t len);
+/* The same for a payload that came unencrypted: dropped once encryption is on, because only a packet that decrypts
+ * shows that the sender has the link key. */
+void br_a2dp_rx_plain(br_a2dp_t* a, uint8_t llid, const uint8_t* data, size_t len);
 /* Timers; call every few tens of ms. */
 void br_a2dp_poll(br_a2dp_t* a);
 /* Sends LMP_detach (0x13 = remote user terminated); end the baseband link once it is acknowledged. */
