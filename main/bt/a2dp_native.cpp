@@ -1288,8 +1288,8 @@ void session_task(void*) {
             if (!q.ok || q.state != 4 || q.head == q.tail) break;
             vTaskDelay(pdMS_TO_TICKS(50));
         }
-        lab("lab page connend");
-        vTaskDelay(pdMS_TO_TICKS(50));
+        // No `lab page connend` here: it makes the C6 page the headphones again, and if they answer before the radio is
+        // off, they hold a dead link until their timeout (20 s). `lab dtm off` in cleanup_radio() ends the connection.
     }
     cleanup_radio();
     const bool lost = audio_stalled || !std::strncmp(s->status, "link lost", 9) || !std::strncmp(s->status, "headphones did not", 18);
