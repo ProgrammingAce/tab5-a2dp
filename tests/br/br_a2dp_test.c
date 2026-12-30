@@ -466,6 +466,85 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
     run(w, a, s, 20000);
 }
 
+/* An SDP client that shares no code with the server. First a data element as text: sequences in {}, UUIDs with a U. All
+ * lengths must add up. Returns the element's size, 0 = malformed. */
+static size_t de_text(const uint8_t* p, size_t n, char* out, size_t cap)
+{
+    if (n < 2) return 0;
+    const unsigned type = p[0] >> 3, size = p[0] & 7u;
+    size_t h = 1, len = (size_t)1 << size;
+    if (size >= 5) {
+        len = 0;
+        for (size_t k = (size_t)1 << (size - 5); k; --k) { if (h >= n) return 0; len = len << 8 | p[h++]; }
+    }
+    if (len > n - h || (type != 1 && type != 3 && type != 4 && type != 6)) return 0;
+    if (type == 3 || type == 6) snprintf(out + strlen(out), cap - strlen(out), type == 3 ? "U" : "{");
+    for (size_t i = 0, u = 1; i < len; i += u) {
+        if (type != 6) snprintf(out + strlen(out), cap - strlen(out), type == 4 ? "%c" : "%02X", p[h + i]);
+        else if (!(u = de_text(p + h + i, len - i, out, cap))) return 0;
+        else if (i + u < len) snprintf(out + strlen(out), cap - strlen(out), " ");
+    }
+    if (type == 6) snprintf(out + strlen(out), cap - strlen(out), "}");
+    return h + len;
+}
+/* The sink opens its SDP channel (0x99, the source's end is 0x43) and says how much it takes. */
+static void sdp_open(world_t* w, br_a2dp_t* a, uint16_t mtu)
+{
+    const uint8_t connect[] = {8, 0, 1, 0, 2, 0x70, 4, 0, 1, 0, 0x99, 0}, cfg_rsp[] = {10, 0, 1, 0, 5, 0x71, 6, 0, 0x43, 0, 0, 0, 0, 0};
+    const uint8_t cfg_req[] = {12, 0, 1, 0, 4, 0x72, 8, 0, 0x43, 0, 0, 0, 1, 2, (uint8_t)mtu, (uint8_t)(mtu >> 8)};
+    br_a2dp_rx(a, 2, connect, sizeof connect);
+    br_a2dp_rx(a, 2, cfg_rsp, sizeof cfg_rsp);
+    br_a2dp_rx(a, 2, cfg_req, sizeof cfg_req);
+    w->to_sink.head = w->to_sink.tail = 0;
+}
+static void sdp_close(world_t* w, br_a2dp_t* a)
+{
+    const uint8_t disconnect[] = {8, 0, 1, 0, 6, 0x73, 4, 0, 0x43, 0, 0x99, 0};
+    br_a2dp_rx(a, 2, disconnect, sizeof disconnect);
+    w->to_sink.head = w->to_sink.tail = 0;
+}
+/* One request with its continuation state; the parameters of the answer go to r. Returns the answer's PDU ID. */
+static int sdp_ask(world_t* w, br_a2dp_t* a, uint8_t pdu, const uint8_t* q, size_t n, const uint8_t* cont, msg_t* r)
+{
+    static uint8_t tid;
+    uint8_t f[80] = {(uint8_t)(6 + n + cont[0]), 0, 0x43, 0, pdu, 0x5A, ++tid, 0, (uint8_t)(1 + n + cont[0])};
+    memcpy(f + 9, q, n);
+    memcpy(f + 9 + n, cont, 1u + cont[0]);
+    br_a2dp_rx(a, 2, f, 10 + n + cont[0]);
+    msg_t m;
+    if (!q_pop(&w->to_sink, &m) || m.llid != 2 || m.n < 11 || m.d[2] != 0x99 || m.d[3]) return -1;
+    if (m.d[0] + 4 != m.n || m.d[1] || m.d[5] != 0x5A || m.d[6] != tid || m.d[7] || m.d[8] + 9 != m.n) return -1;
+    r->n = (uint16_t)(m.n - 9);
+    memcpy(r->d, m.d + 9, r->n);
+    return m.d[4];
+}
+/* The attributes `ids` of a handle (PDU 4) or of all records with a pattern (6), read in pieces of at most max bytes */
+static const char* sdp_read(world_t* w, br_a2dp_t* a, uint8_t pdu, const uint8_t* what, size_t n, uint16_t max, uint16_t mtu,
+                            const uint8_t* ids)
+{
+    static char text[2048];
+    uint8_t q[60], all[1024], cont[17] = {0};
+    size_t len = 0;
+    memcpy(q, what, n);
+    q[n] = (uint8_t)(max >> 8); q[n + 1] = (uint8_t)max;
+    memcpy(q + n + 2, ids, 2u + ids[1]);
+    text[0] = 0;
+    do {
+        msg_t r;
+        if (sdp_ask(w, a, pdu, q, n + 4 + ids[1], cont, &r) != pdu + 1) return "no answer";
+        const size_t k = (size_t)(r.d[0] << 8 | r.d[1]);
+        if (r.n + 5 > mtu) return "larger than the MTU";
+        if (!k || k > max || k + 3 > r.n || k + 3u + r.d[2 + k] != r.n || r.d[2 + k] > 16) return "malformed answer";
+        if (len + k > sizeof all) return "endless";
+        memcpy(all + len, r.d + 2, k);
+        len += k;
+        memcpy(cont, r.d + 2 + k, 1u + r.d[2 + k]);
+    } while (cont[0]);
+    return de_text(all, len, text, sizeof text) == len ? text : "malformed elements";
+}
+#define SOURCE_RECORD "{0000 00010001 0001 {U110A} 0004 {{U0100 0019} {U0019 0103}} 0005 {U1002} 0009 {{U110D 0103}} 0100 Tab5 0311 0001}"
+#define REMOTE_RECORD "{0000 00010002 0001 {U110C} 0004 {{U0100 0017} {U0017 0100}} 0005 {U1002} 0009 {{U110E 0100}} 0311 0001}"
+
 void run_a2dp_tests(void)
 {
     static world_t w;
@@ -729,6 +808,82 @@ void run_a2dp_tests(void)
     CHECK(br_a2dp_start(&a) == 1);
     run(&w, &a, &s, 500);
     CHECK(br_a2dp_streaming(&a) && w.ev_streaming == streams + 1);
+    /* SDP: the record of the A2DP source and the one of the AVRCP target, which a headset looks up before it opens AVCTP.
+     * Whatever the size of the pieces and the sink's MTU, the same attributes arrive. */
+    static const uint8_t every[] = {0x35, 5, 0x0A, 0, 0, 0xFF, 0xFF}, some[] = {0x35, 12, 9, 0, 1, 9, 0, 9, 9, 0, 13, 9, 3, 0x11};
+    static const struct { const uint8_t* ids; uint8_t pdu, n, what[20]; const char* text; } reads[] = {
+        {every, 6, 5, {0x35, 3, 0x19, 0x11, 0x0A}, "{" SOURCE_RECORD "}"},
+        {every, 6, 5, {0x35, 3, 0x19, 0x11, 0x0D}, "{" SOURCE_RECORD "}"},
+        {every, 6, 5, {0x35, 3, 0x19, 0x00, 0x19}, "{" SOURCE_RECORD "}"},
+        {every, 6, 5, {0x35, 3, 0x19, 0x11, 0x0C}, "{" REMOTE_RECORD "}"},
+        {every, 6, 5, {0x35, 3, 0x19, 0x00, 0x17}, "{" REMOTE_RECORD "}"},                               /* BTstack */
+        {some, 6, 5, {0x35, 3, 0x19, 0x11, 0x0E}, "{{0001 {U110C} 0009 {{U110E 0100}} 0311 0001}}"},     /* ESP-IDF */
+        {every, 6, 5, {0x35, 3, 0x19, 0x01, 0x00}, "{" SOURCE_RECORD " " REMOTE_RECORD "}"},             /* BlueZ */
+        {every, 6, 5, {0x35, 3, 0x19, 0x10, 0x02}, "{" SOURCE_RECORD " " REMOTE_RECORD "}"},
+        {every, 6, 8, {0x35, 6, 0x19, 0x01, 0x00, 0x19, 0x00, 0x17}, "{" REMOTE_RECORD "}"},
+        {every, 6, 8, {0x35, 6, 0x19, 0x11, 0x0A, 0x19, 0x11, 0x0C}, "{}"},
+        {every, 6, 5, {0x35, 3, 0x19, 0x11, 0x0F}, "{}"},
+        {every, 6, 7, {0x35, 5, 0x1A, 0, 0, 0x11, 0x0C}, "{" REMOTE_RECORD "}"},
+        {every, 6, 19, {0x35, 17, 0x1C, 0, 0, 0x11, 0x0C, 0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5F, 0x9B, 0x34, 0xFB}, "{" REMOTE_RECORD "}"},
+        {every, 4, 4, {0, 1, 0, 1}, SOURCE_RECORD},
+        {every, 4, 4, {0, 1, 0, 2}, REMOTE_RECORD},
+        {some, 4, 4, {0, 1, 0, 2}, "{0001 {U110C} 0009 {{U110E 0100}} 0311 0001}"},
+    };
+    static const uint16_t mtus[] = {48, 128, 672};
+    static const uint8_t first[1] = {0};
+    for (size_t m = 0; m < sizeof mtus / sizeof mtus[0]; ++m) {
+        sdp_open(&w, &a, mtus[m]);
+        for (size_t i = 0; i < sizeof reads / sizeof reads[0]; ++i)
+            for (uint32_t max = 7; max <= 0xFFFF; max += max < 200 ? 1 : 65335) {
+                const char* got = sdp_read(&w, &a, reads[i].pdu, reads[i].what, reads[i].n, (uint16_t)max, mtus[m], reads[i].ids);
+                CHECK(!strcmp(got, reads[i].text));
+                if (strcmp(got, reads[i].text)) {
+                    fprintf(stderr, "SDP read %u, MTU %u, max %u: %s\n", (unsigned)i, mtus[m], (unsigned)max, got);
+                    break;
+                }
+            }
+        /* handles only: no more than the sink asks for, the A2DP source first */
+        static const uint8_t both[] = {0, 2, 0, 2, 0, 1, 0, 1, 0, 1, 0, 2, 0}, remote[] = {0, 1, 0, 1, 0, 1, 0, 2, 0};
+        for (uint32_t max = 0; max <= 0xFFFF; max += max < 4 ? 1 : 65531) {
+            const uint8_t l2cap[] = {0x35, 3, 0x19, 0x01, 0x00, (uint8_t)(max >> 8), (uint8_t)max};
+            const uint8_t target[] = {0x35, 3, 0x19, 0x11, 0x0C, (uint8_t)(max >> 8), (uint8_t)max};
+            const uint8_t n = max < 2 ? (uint8_t)max : 2;
+            CHECK(sdp_ask(&w, &a, 2, l2cap, sizeof l2cap, first, &reply) == 3 && reply.n == 5 + 4 * n);
+            CHECK(reply.d[1] == n && reply.d[3] == n && !memcmp(reply.d + 4, both + 4, 4u * n) && !reply.d[4 + 4 * n]);
+            CHECK(sdp_ask(&w, &a, 2, target, sizeof target, first, &reply) == 3 && reply.n == (n ? 9 : 5));
+            CHECK(!n || !memcmp(reply.d, remote, sizeof remote));
+        }
+        for (uint8_t handle = 0; handle < 6; ++handle) { /* 1 and 2 exist */
+            const uint8_t q[] = {0, 1, 0, handle, 0, 100, 0x35, 3, 9, 0, 0};
+            const int pdu = sdp_ask(&w, &a, 4, q, sizeof q, first, &reply);
+            CHECK(handle == 1 || handle == 2 ? pdu == 5 : pdu == 1 && reply.n == 2 && reply.d[1] == 2);
+        }
+        sdp_close(&w, &a);
+    }
+    /* the answer to a search for the A2DP source, as it was with that record alone */
+    static const uint8_t source[] = {
+        0x00, 0x4D, 0x35, 0x4B, 0x35, 0x49, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x01, 0x09, 0x00, 0x01, 0x35, 0x03, 0x19,
+        0x11, 0x0A, 0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x19, 0x35, 0x06, 0x19, 0x00, 0x19,
+        0x09, 0x01, 0x03, 0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11,
+        0x0D, 0x09, 0x01, 0x03, 0x09, 0x01, 0x00, 0x25, 0x04, 'T', 'a', 'b', '5', 0x09, 0x03, 0x11, 0x09, 0x00, 0x01, 0x00};
+    const uint8_t a2dp[] = {0x35, 3, 0x19, 0x11, 0x0A, 0xFF, 0xFF, 0x35, 5, 0x0A, 0, 0, 0xFF, 0xFF};
+    sdp_open(&w, &a, 672);
+    CHECK(sdp_ask(&w, &a, 6, a2dp, sizeof a2dp, first, &reply) == 7);
+    CHECK(reply.n == sizeof source && !memcmp(reply.d, source, sizeof source));
+    /* UNIT INFO and SUBUNIT INFO (AVRCP 1.6.2 figures 25.1 to 25.4), GetCapabilities: company IDs, events */
+    static const struct { uint8_t qn, q[11], rn, r[15]; } info[] = {
+        {8, {1, 0xFF, 0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, 8, {0x0C, 0xFF, 0x30, 7, 0x48, 0x00, 0x19, 0x58}},
+        {8, {1, 0xFF, 0x31, 7, 0xFF, 0xFF, 0xFF, 0xFF}, 8, {0x0C, 0xFF, 0x31, 7, 0x48, 0xFF, 0xFF, 0xFF}},
+        {11, {1, 0x48, 0, 0x00, 0x19, 0x58, 0x10, 0, 0, 1, 2}, 15, {0x0C, 0x48, 0, 0x00, 0x19, 0x58, 0x10, 0, 0, 5, 2, 1, 0x00, 0x19, 0x58}},
+        {11, {1, 0x48, 0, 0x00, 0x19, 0x58, 0x10, 0, 0, 1, 3}, 13, {0x0C, 0x48, 0, 0x00, 0x19, 0x58, 0x10, 0, 0, 3, 3, 1, 1}},
+    };
+    for (size_t i = 0; i < sizeof info / sizeof info[0]; ++i) {
+        uint8_t q[18] = {(uint8_t)(3 + info[i].qn), 0, 0x44, 0, 0x50, 0x11, 0x0E};
+        memcpy(q + 7, info[i].q, info[i].qn);
+        br_a2dp_rx(&a, 2, q, 7u + info[i].qn);
+        CHECK(q_pop(&w.to_sink, &reply) && reply.n == 7 + info[i].rn && reply.d[0] == 3 + info[i].rn && reply.d[2] == 0x88);
+        CHECK(reply.d[4] == 0x52 && reply.d[5] == 0x11 && reply.d[6] == 0x0E && !memcmp(reply.d + 7, info[i].r, info[i].rn));
+    }
     /* The peer must reserve for task-based payload STOP processing, on all
      * feature-exchange paths (Core Vol 2 Part C 3.3, bits20..22). */
     br_a2dp_connected(&a);

@@ -155,7 +155,7 @@ static br_a2dp_ch_t* ch_by_scid(br_a2dp_t* a, uint16_t scid)
     return NULL;
 }
 
-/* ---- SDP server (Core Vol 3 Part B): one record, A2DP Source (A2DP 1.3 §5.3, mandatory for a SRC) --------------- */
+/* ---- SDP server (Core Vol 3 Part B): A2DP Source (A2DP 1.3 §5.3, mandatory for a SRC) and AVRCP target ---------- */
 /* Attributes in ascending ID order: {id, encoded value}. Big-endian data elements. */
 static const uint8_t kSdpRecord[] = {
     0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x01,                          /* ServiceRecordHandle 0x00010001 */
@@ -167,8 +167,29 @@ static const uint8_t kSdpRecord[] = {
     0x09, 0x01, 0x00, 0x25, 0x04, 'T', 'a', 'b', '5',                        /* ServiceName */
     0x09, 0x03, 0x11, 0x09, 0x00, 0x01,                                      /* SupportedFeatures: player */
 };
-#define SDP_HANDLE 0x00010001u
-static const uint16_t kSdpUuids[] = {0x110A, 0x0100, 0x0019, 0x1002, 0x110D};
+/* AVRCP target: some headsets look for it and open AVCTP for their keys only if they find it. Version 1.0 is what
+ * avctp_on() can keep: from 1.3 on, a player must also answer GetElementAttributes and GetPlayStatus (1.3 §4.8.1). */
+static const uint8_t kSdpRemote[] = {
+    0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x02,                          /* ServiceRecordHandle 0x00010002 */
+    0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x0C,                          /* ServiceClassIDList: AVRCP target */
+    0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17, /* ProtocolDescriptorList: L2CAP 0x17 */
+    0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x00,                          /*   AVCTP 1.0 */
+    0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02,                          /* BrowseGroupList: PublicBrowseRoot */
+    0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x00, /* ProfileDescriptorList: AVRCP 1.0 */
+    0x09, 0x03, 0x11, 0x09, 0x00, 0x01,                                      /* SupportedFeatures: category 1, player */
+};
+typedef struct {
+    const uint8_t* attrs; /* starts with the handle, at offset 4 */
+    size_t len;
+    uint16_t uuids[5];
+} sdp_record_t;
+#define SDP_RECORDS 2
+static const sdp_record_t kSdpRecords[SDP_RECORDS] = {
+    {kSdpRecord, sizeof kSdpRecord, {0x110A, 0x0100, 0x0019, 0x1002, 0x110D}},
+    {kSdpRemote, sizeof kSdpRemote, {0x110C, 0x0100, 0x0017, 0x1002, 0x110E}},
+};
+/* the attribute lists of all records: 141 bytes, so one-byte sequence lengths do */
+#define SDP_LISTS (2 + sizeof kSdpRecord + 2 + sizeof kSdpRemote)
 
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -195,7 +216,7 @@ static size_t sdp_seq(const uint8_t* p, size_t n, const uint8_t** body, size_t* 
     return h + len;
 }
 /* Every UUID of the search pattern must be in the record (16/32-bit, or 128-bit on the Base UUID). */
-static int sdp_match(const uint8_t* pat, size_t n)
+static int sdp_match(const sdp_record_t* rec, const uint8_t* pat, size_t n)
 {
     static const uint8_t base[12] = {0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB};
     for (size_t i = 0; i < n;) {
@@ -209,21 +230,20 @@ static int sdp_match(const uint8_t* pat, size_t n)
         else if (len == 16 && !memcmp(u + 4, base, 12)) v = be32(u);
         else return 0;
         int found = 0;
-        for (size_t k = 0; k < sizeof kSdpUuids / sizeof kSdpUuids[0]; ++k) found |= v == kSdpUuids[k];
+        for (size_t k = 0; k < sizeof rec->uuids / sizeof rec->uuids[0]; ++k) found |= v == rec->uuids[k];
         if (!found) return 0;
         i += h + len;
     }
     return 1;
 }
 /* The record's attributes selected by an AttributeIDList, as one data element sequence. */
-static size_t sdp_attrs(const uint8_t* ids, size_t n, uint8_t* out, size_t cap)
+static size_t sdp_attrs(const sdp_record_t* rec, const uint8_t* ids, size_t n, uint8_t* out, size_t cap)
 {
-    uint8_t body[sizeof kSdpRecord];
     size_t bl = 0;
-    for (size_t r = 0; r < sizeof kSdpRecord;) {
-        const uint16_t id = be16(kSdpRecord + r + 1);
+    for (size_t r = 0; r < rec->len;) {
+        const uint16_t id = be16(rec->attrs + r + 1);
         uint8_t type; size_t len;
-        const size_t h = sdp_de(kSdpRecord + r + 3, sizeof kSdpRecord - r - 3, &type, &len);
+        const size_t h = sdp_de(rec->attrs + r + 3, rec->len - r - 3, &type, &len);
         const size_t sz = 3 + h + len;
         int want = 0;
         for (size_t i = 0; i < n;) {
@@ -234,12 +254,10 @@ static size_t sdp_attrs(const uint8_t* ids, size_t n, uint8_t* out, size_t cap)
             else if (il == 4) want |= be16(ids + i + ih) <= id && id <= be16(ids + i + ih + 2);
             i += ih + il;
         }
-        if (want) { memcpy(body + bl, kSdpRecord + r, sz); bl += sz; }
+        if (want && 2 + bl + sz <= cap) { memcpy(out + 2 + bl, rec->attrs + r, sz); bl += sz; }
         r += sz;
     }
-    if (bl + 2 > cap) return 0;
     out[0] = 0x35; out[1] = (uint8_t)bl;
-    memcpy(out + 2, body, bl);
     return bl + 2;
 }
 static void sdp_send(br_a2dp_t* a, uint8_t pdu, uint16_t tid, const uint8_t* p, size_t n)
@@ -263,6 +281,7 @@ static void sdp_attr_response(br_a2dp_t* a, uint8_t pdu, uint16_t tid, const uin
     if (cn >= 1 && cont[0] == 2 && cn >= 3) off = be16(cont + 1);
     else if (cn >= 1 && cont[0] != 0) { sdp_error(a, tid, 0x0005); return; }
     if (off > fl) { sdp_error(a, tid, 0x0005); return; }
+    if (max > a->sdp.peer_mtu - 10) max = (uint16_t)(a->sdp.peer_mtu - 10); /* 10: the rest of the PDU */
     if (max < 7) max = 7;
     if (max > 160) max = 160;
     const size_t take = fl - off < max ? fl - off : max;
@@ -286,21 +305,27 @@ static void sdp_on(br_a2dp_t* a, const uint8_t* m, size_t n)
     switch (pdu) {
     case 0x02: { /* ServiceSearchRequest: pattern, max count, continuation */
         if (!(used = sdp_seq(p, plen, &pat, &pl)) || used + 3 > plen) { sdp_error(a, tid, 0x0003); return; }
-        const int hit = sdp_match(pat, pl) && be16(p + used) > 0;
-        uint8_t r[2 + 2 + 4 + 1] = {0, (uint8_t)hit, 0, (uint8_t)hit};
+        uint8_t r[2 + 2 + 4 * SDP_RECORDS + 1] = {0};
         size_t rn = 4;
-        if (hit) { r[4] = SDP_HANDLE >> 24; r[5] = (uint8_t)(SDP_HANDLE >> 16); r[6] = (uint8_t)(SDP_HANDLE >> 8); r[7] = (uint8_t)SDP_HANDLE; rn = 8; }
-        r[rn++] = 0;
-        sdp_send(a, 0x03, tid, r, rn);
-        a2_log(a, "SDP: service search -> %d record(s)", hit);
+        for (int k = 0; k < SDP_RECORDS; ++k) {
+            if (r[1] >= be16(p + used) || !sdp_match(&kSdpRecords[k], pat, pl)) continue;
+            memcpy(r + rn, kSdpRecords[k].attrs + 4, 4);
+            rn += 4;
+            r[3] = ++r[1];
+        }
+        sdp_send(a, 0x03, tid, r, rn + 1);
+        a2_log(a, "SDP: service search -> %d record(s)", r[1]);
         return;
     }
     case 0x04: { /* ServiceAttributeRequest: handle, max bytes, attribute IDs, continuation */
         if (plen < 6) { sdp_error(a, tid, 0x0003); return; }
-        if (be32(p) != SDP_HANDLE) { sdp_error(a, tid, 0x0002); return; }
+        const sdp_record_t* rec = NULL;
+        for (int k = 0; k < SDP_RECORDS; ++k)
+            if (!memcmp(p, kSdpRecords[k].attrs + 4, 4)) rec = &kSdpRecords[k];
+        if (!rec) { sdp_error(a, tid, 0x0002); return; }
         if (!(u = sdp_seq(p + 6, plen - 6u, &ids, &il))) { sdp_error(a, tid, 0x0003); return; }
-        uint8_t full[2 + sizeof kSdpRecord];
-        const size_t fl = sdp_attrs(ids, il, full, sizeof full);
+        uint8_t full[SDP_LISTS];
+        const size_t fl = sdp_attrs(rec, ids, il, full, sizeof full);
         sdp_attr_response(a, 0x05, tid, full, fl, be16(p + 4), p + 6 + u, plen - 6u - u);
         a2_log(a, "SDP: attributes of our record (%u bytes)", (unsigned)fl);
         return;
@@ -309,14 +334,11 @@ static void sdp_on(br_a2dp_t* a, const uint8_t* m, size_t n)
         if (!(used = sdp_seq(p, plen, &pat, &pl)) || used + 2 > plen) { sdp_error(a, tid, 0x0003); return; }
         const uint16_t max = be16(p + used);
         if (!(u = sdp_seq(p + used + 2, plen - used - 2u, &ids, &il))) { sdp_error(a, tid, 0x0003); return; }
-        uint8_t full[4 + sizeof kSdpRecord];
+        uint8_t full[2 + SDP_LISTS];
         size_t fl = 2;
-        full[0] = 0x35; full[1] = 0;
-        if (sdp_match(pat, pl)) {
-            const size_t al = sdp_attrs(ids, il, full + 2, sizeof full - 2);
-            full[1] = (uint8_t)al;
-            fl += al;
-        }
+        for (int k = 0; k < SDP_RECORDS; ++k)
+            if (sdp_match(&kSdpRecords[k], pat, pl)) fl += sdp_attrs(&kSdpRecords[k], ids, il, full + fl, sizeof full - fl);
+        full[0] = 0x35; full[1] = (uint8_t)(fl - 2);
         sdp_attr_response(a, 0x07, tid, full, fl, max, p + used + 2 + u, plen - used - 2u - u);
         a2_log(a, "SDP: search + attributes -> %u bytes", (unsigned)fl);
         return;
@@ -761,12 +783,12 @@ static void avctp_on(br_a2dp_t* a, const uint8_t* p, size_t n)
             if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_REMOTE, &event);
         } else a2_log(a, "AVRCP: unsupported pass-through operation 0x%02X", op);
     } else if (avc[2] == 0x30 && avc_len >= 3) { /* UNIT INFO */
-        rsp[0] = 0x0C; rsp[1] = 0x07; rsp[2] = 0x30; rsp[3] = 0xFF;
-        rsp[4] = 0x00; rsp[5] = 0xFF; rsp[6] = 0xFF;
-        out_len = 10;
+        rsp[0] = 0x0C; rsp[1] = avc[1]; rsp[2] = 0x30; rsp[3] = 0x07; rsp[4] = 0x48;
+        rsp[5] = 0x00; rsp[6] = 0x19; rsp[7] = 0x58; /* Company ID: Bluetooth SIG */
+        out_len = 11;
     } else if (avc[2] == 0x31 && avc_len >= 3) { /* SUBUNIT INFO: one panel subunit */
-        rsp[0] = 0x0C; rsp[1] = avc[1]; rsp[2] = 0x31; rsp[3] = 0x48;
-        memset(rsp + 4, 0xFF, 4);
+        rsp[0] = 0x0C; rsp[1] = avc[1]; rsp[2] = 0x31; rsp[3] = 0x07; rsp[4] = 0x48;
+        memset(rsp + 5, 0xFF, 3);
         out_len = 11;
     } else if (avc[2] == 0x00 && avc_len >= 11 && avc[6] == 0x10 && avc[7] == 0 &&
                avc[8] == 0 && avc[9] == 1) { /* AVRCP GetCapabilities */
@@ -775,7 +797,7 @@ static void avctp_on(br_a2dp_t* a, const uint8_t* p, size_t n)
         memcpy(rsp + 3, avc + 3, 4); /* Company ID and PDU ID */
         rsp[7] = 0; /* single response packet */
         if (cap == 0x02) { /* company IDs: Bluetooth SIG */
-            rsp[8] = 0; rsp[9] = 4;
+            rsp[8] = 0; rsp[9] = 5;
             rsp[10] = cap; rsp[11] = 1; rsp[12] = 0x00; rsp[13] = 0x19; rsp[14] = 0x58;
             out_len = 18;
         } else if (cap == 0x03) { /* play-status-change notification */
