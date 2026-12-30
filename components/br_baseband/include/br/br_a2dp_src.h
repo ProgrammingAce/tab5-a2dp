@@ -111,6 +111,7 @@ typedef struct br_a2dp {
     uint8_t resuming;
     uint32_t resume_at;
     uint8_t key_size; /* negotiated encryption key size (16 unless the sink proposes 7..15) */
+    uint8_t enc_asked, enc_tid; /* the sink asked for encryption; transaction ID of the start of encryption */
     /* remote name (LMP_name_req after encryption; 14-byte fragments) */
     uint8_t name_state, name_len;
     char peer_name[BR_A2DP_NAME_MAX + 1];
