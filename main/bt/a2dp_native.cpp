@@ -1,4 +1,5 @@
 #include "bt/a2dp_native.h"
+#include "bt/a2dp_pace.h"
 #include "bt/a2dp_progress.h"
 #include "bt/a2dp_rate.h"
 
@@ -599,7 +600,7 @@ void encoder_run() {
             std::printf("A2DP test gap %d ms done (%s)\n", gap, gap_drop ? "audio dropped" : "catching up in a burst");
         }
         // real-time pacing with ~40 ms lead into the C6 ring (128 frames there)
-        const int64_t due = (esp_timer_get_time() - t0) * st.freq / spf * (1000000 + pace_ppm.load()) / 1000000 / 1000000 + 14;
+        const int64_t due = frames_due(esp_timer_get_time() - t0, st.freq, spf, pace_ppm.load());
         if (static_cast<int64_t>(made) >= due) { vTaskDelay(pdMS_TO_TICKS(4)); continue; }
         // adaptive bitpool: change only between batches (one frame length per push)
         enc.s16BitPool = static_cast<SINT16>(std::max<int>(std::max<int>(st.min_bitpool, 2),

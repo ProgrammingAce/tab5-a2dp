@@ -39,6 +39,7 @@
 #include "cis_c6.h"
 #include "br/br.h"
 #include "br/br_fast.h"
+#include "br_event_index.h"
 #include "br_flow.h"
 #include "sbc_beep.h"
 
@@ -1015,7 +1016,7 @@ static void conn_fill_task(void *unused)
  * controller run the rescheduler (and this hook) an extra time; counting calls then flipped TX/RX parity mid-
  * connection (measured: our POLL frames appeared in the peripheral's slots). k = (previous start - first start)/625
  * rounded; a second call with the same k re-applies the same configuration without advancing any state machine. */
-static uint32_t s_hop_ref, s_hop_last_k = 0xFFFFFFFFu;
+static uint32_t s_hop_ref, s_hop_ref_k, s_hop_last_k = 0xFFFFFFFFu;
 static uint8_t s_hop_last_f = 0xFF;
 static bool s_hop_last_rx;
 static volatile uint32_t s_hop_dups, s_hop_jumps;
@@ -1038,8 +1039,8 @@ IRAM_ATTR static void dtm_hop_event(void *context, void *descriptor)
 	/* inline lab_ram_span: this runs from the radio ISR path, keep it in IRAM */
 	if ((item & 3u) || item < SOC_DRAM_LOW || item >= SOC_DRAM_HIGH - 56) { ++s_hop_bad; return; }
 	const uint32_t prev = *(volatile uint32_t *)((uint8_t *)context + 24); /* previous start */
-	if (s_hop_events == 0) { s_hop_ref = prev; s_hop_last_k = 0xFFFFFFFFu; }
-	uint32_t k = (uint32_t)(prev - s_hop_ref + 312u) / 625u;
+	if (s_hop_events == 0) { s_hop_ref = prev; s_hop_ref_k = 0; s_hop_last_k = 0xFFFFFFFFu; }
+	uint32_t k = br_event_index(&s_hop_ref, &s_hop_ref_k, prev);
 	const bool dup = (k == s_hop_last_k);
 	if (dup) ++s_hop_dups;
 	else if (s_hop_last_k != 0xFFFFFFFFu && k > s_hop_last_k + 1u) {
@@ -1268,7 +1269,7 @@ IRAM_ATTR static void dtm_hop_event(void *context, void *descriptor)
 				s_page_state = 2;
 				if (s_page_r2skip && s_page_r2late) { s_itvl_adj = s_page_r2late; s_r2_adj = true; }
 				if (s_page_shift) s_itvl_adj += (int32_t)PAGE_SHIFT_US;  /* the FHS event started that much early */
-				s_hop_ref = prev + (s_page_shift ? PAGE_SHIFT_US : 0u) - k * 625u;  /* 1.4.249: grid starts at the FHS */
+				s_hop_ref = prev + (s_page_shift ? PAGE_SHIFT_US : 0u); s_hop_ref_k = k;  /* 1.4.249: grid starts at the FHS */
 				++s_reanchors;
 				if (s_t3_n < 8) {
 					s_t3[s_t3_n][0] = *(volatile uint32_t *)((uint8_t *)context + 24);

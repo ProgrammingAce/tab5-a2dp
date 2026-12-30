@@ -11,3 +11,5 @@ gcc $CFLAGS "$DIR/test/test_cis_c6_crash.c" "$DIR/main/cis_c6_crash.c" -o "$TMP/
 "$TMP/cis_c6_crash_test"
 gcc $CFLAGS "$DIR/test/test_br_flow.c" -o "$TMP/br_flow_test"
 "$TMP/br_flow_test"
+gcc $CFLAGS "$DIR/test/test_br_event_index.c" -o "$TMP/br_event_index_test"
+"$TMP/br_event_index_test"
