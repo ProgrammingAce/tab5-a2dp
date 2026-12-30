@@ -90,7 +90,9 @@ struct Session {
     std::atomic<bool> suspended{false};
     std::atomic<bool> sink_paused{false};
     std::atomic<bool> suspend_requested{false};
-    bool suspend_local = false;  // worker only: the next BR_A2DP_EV_SUSPENDED answers our own SUSPEND
+    std::atomic<bool> suspend_local{false};  // our own SUSPEND is out: the next BR_A2DP_EV_SUSPENDED answers it
+    // No media until a resume. True as soon as we decide to suspend, so that a Play right after a pause is not lost.
+    bool resting() const { return media_paused || suspend_local || suspended; }
     uint8_t detach_reason = 0;  // the sink's LMP_detach reason (0 = none)
     br_a2dp_stream_t stream = {};
     bool asked48 = false;  // this connection asked the sink for 48 kHz
@@ -444,11 +446,14 @@ void io_event(void*, int ev, const void* arg) {
         const auto& key = *static_cast<const br_a2dp_remote_t*>(arg);
         if (!key.pressed) break;
         std::printf("A2DP headphone key 0x%02X\n", key.operation);
-        if (key.operation == 0x44 && (s->media_paused || s->suspended) && s->connected) {
+        if (key.operation == 0x44) {
             s->sink_paused = false;
-            s->resume_requested = true;
-            s->remote_play_pending = true;
-            break;
+            s->suspend_requested = false;  // a pause the worker has not carried out yet
+            if (s->resting() && s->connected) {
+                s->resume_requested = true;
+                s->remote_play_pending = true;
+                break;
+            }
         }
         switch (key.operation) {
         case 0x44: source::play(); break;           // play
@@ -457,6 +462,7 @@ void io_event(void*, int ev, const void* arg) {
             if (key.operation == 0x45) source::stop(); else source::pause();
             s->sink_paused = true;
             s->suspend_requested = true;
+            s->remote_play_pending = false;  // a play key just before it
             break;
         case 0x4B: source::next_track(); break;     // forward
         case 0x4C: source::previous_track(); break; // backward
@@ -477,8 +483,9 @@ void io_event(void*, int ev, const void* arg) {
         last_pcm_us = esp_timer_get_time();
         s->state = State::Streaming;
         s->suspended = false;
-        s->sink_paused = false;
+        s->sink_paused = s->suspend_requested.load();  // the pause key came while our START was out: it still counts
         s->suspend_local = false;
+        s->resume_requested = false;  // write_pcm() kept asking until now; left over, it would undo the next pause
         reconnect_left = 0;
         {  // the device that plays becomes the default (auto-reconnect target)
             SavedLock l;
@@ -503,6 +510,7 @@ void io_event(void*, int ev, const void* arg) {
         // No media while suspended (AVDTP): the C6 stops sending and the encoder ends. The stream stays suspended
         // until the headset starts it, its play key arrives, or something local plays (request_resume / write_pcm);
         // BR_A2DP_EV_STREAMING re-arms both.
+        s->suspended = true;  // before suspend_local is cleared: resting() has to stay true
         if (s->state == State::Streaming) {
             lab("lab page stream 0 0 1 0");
             s->state = State::Connected;
@@ -512,7 +520,6 @@ void io_event(void*, int ev, const void* arg) {
             source::pause();
         }
         s->suspend_local = false;
-        s->suspended = true;
         set_status(s->sink_paused ? "connected; paused by the headphones" : "connected; idle (stream suspended)");
         break;
     default: break;
@@ -1048,23 +1055,27 @@ void session_task(void*) {
             }
             if (!resumed) std::printf("A2DP media resume deferred; headset link is still active\n");
         }
-        if (s->suspended && !s->media_paused && s->resume_requested.exchange(false)) {
+        // sink_paused: write_pcm() asked just before the headset paused
+        if (s->suspended && !s->media_paused && s->resume_requested.exchange(false) && !s->sink_paused) {
             if (br_a2dp_start(&s->eng)) std::printf("A2DP starting the suspended stream\n");
             else std::printf("A2DP start deferred: no suspended stream\n");
         }
         {
-            const bool asked = s->suspend_requested.exchange(false);
+            // A pause that comes before the stream runs, or while our START is out, waits until then.
+            const bool asked = (s->state == State::Streaming || s->suspended) && !s->eng.resuming &&
+                               s->suspend_requested.exchange(false);
             const bool idle = !s->beep && !tone_hz && esp_timer_get_time() - last_pcm_us.load() > kIdleSuspendUs;
             if (s->state == State::Streaming && (asked || idle)) {
+                s->suspend_local = true;
+                if (!s->sink_paused && (asked || tone_hz)) s->resume_requested = true;  // a Play came just before that
                 // Stop the producers first, then tell the headset: no media may follow an AVDTP SUSPEND.
                 lab("lab page stream 0 0 1 0");
                 s->state = State::Connected;
                 while (enc_task) vTaskDelay(pdMS_TO_TICKS(10));
-                s->suspend_local = true;
                 std::printf("A2DP suspending the stream (%s)\n", asked ? "headphones paused" : "nothing playing");
                 if (!br_a2dp_suspend(&s->eng)) {
-                    s->suspend_local = false;
                     s->suspended = true;
+                    s->suspend_local = false;
                     set_status("connected; idle (stream suspended)");
                 } else {
                     suspend_wait_at = esp_timer_get_time() + 2000000;
@@ -1382,6 +1393,15 @@ bool start(Kind kind, const uint8_t* addr, bool beep = false) {
     return true;
 }
 
+// Connect to the same headphones again without being asked. Music that was paused has to stay paused, also for an app
+// that feeds write_pcm() all the time: start() clears the pause, so ask for it again.
+bool reconnect() {
+    const bool paused = s->sink_paused || s->suspend_requested;
+    if (!start(Kind::Connect, s->peer_valid ? s->peer : nullptr)) return false;
+    if (paused) s->suspend_requested = true;
+    return true;
+}
+
 void supervisor_task(void*) {
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1389,21 +1409,21 @@ void supervisor_task(void*) {
             rate_switch_at = 0;
             std::printf("A2DP reconnecting at the learned sample rate\n");
             quality_start = true;  // keep the retry budgets of the session that stalled
-            if (!start(Kind::Connect, s->peer_valid ? s->peer : nullptr)) { quality_start = false; audio_recovering = false; }
+            if (!reconnect()) { quality_start = false; audio_recovering = false; }
             continue;
         }
         if (!task && !user_stop && quality_at && esp_timer_get_time() >= quality_at) {
             quality_at = 0;
             std::printf("A2DP reconnecting for link quality (%d tries left)\n", quality_left.load());
             quality_start = true;
-            if (!start(Kind::Connect, s->peer_valid ? s->peer : nullptr)) quality_start = false;
+            if (!reconnect()) quality_start = false;
             continue;
         }
         if (!auto_on || user_stop || task || reconnect_left <= 0 || esp_timer_get_time() < reconnect_at) continue;
         --reconnect_left;
         std::printf("A2DP auto-reconnect (%d left)\n", reconnect_left.load());
         // after a link loss: the same headphones; after boot: the default
-        if (!start(Kind::Connect, s->peer_valid ? s->peer : nullptr)) reconnect_left = 0;
+        if (!reconnect()) reconnect_left = 0;
         reconnect_at = esp_timer_get_time() + 15 * 1000000LL;
     }
 }
@@ -1553,15 +1573,18 @@ void init() {
 bool ready() {
     // An idle-suspended stream still takes audio (write_pcm starts it again); one the headset paused does not.
     return s && !s->beep && !tone_hz &&
-           (s->state == State::Streaming || (s->suspended && !s->sink_paused && !s->media_paused && s->connected));
+           (s->state == State::Streaming || (s->state == State::Connected && (s->suspend_local || s->suspended) &&
+                                             !s->sink_paused && !s->media_paused));
 }
 void request_resume() {
-    if (!s || !(s->media_paused || s->suspended)) return;
+    if (!s) return;
     s->sink_paused = false;  // an explicit local Play overrides the headset's pause
+    s->suspend_requested = false;
+    if (!s->resting()) return;
     s->resume_requested = true;
     if (xTaskGetCurrentTaskHandle() == task) return;
     const int64_t until = esp_timer_get_time() + 1000000;
-    while ((s->media_paused || s->suspended) && task && esp_timer_get_time() < until) vTaskDelay(pdMS_TO_TICKS(5));
+    while (s->resting() && task && esp_timer_get_time() < until) vTaskDelay(pdMS_TO_TICKS(5));
 }
 bool recovering_audio() { return audio_recovering; }
 int rate() { return ready() ? static_cast<int>(s->stream.freq) : 0; }
@@ -1573,7 +1596,7 @@ size_t write_pcm(const int16_t* stereo, size_t frames, int timeout_ms) {
     const uint32_t max_level = s->stream.freq * 120 / 1000;
     last_pcm_us = esp_timer_get_time();
     while (done < frames && ready()) {
-        if (s->suspended) {  // idle-suspended: audio is back, start the stream and wait for it
+        if (s->suspend_local || s->suspended) {  // idle-suspended: audio is back, start the stream and wait for it
             s->resume_requested = true;
             if (esp_timer_get_time() > until) break;
             vTaskDelay(pdMS_TO_TICKS(5));
@@ -1910,7 +1933,7 @@ void command(const char* line) {
         return;
     }
     if (!std::strcmp(c, "resume") && n == 2) {   // test: start a suspended stream again
-        if (s && (s->suspended || s->media_paused)) { s->sink_paused = false; s->resume_requested = true; }
+        request_resume();
         return;
     }
     if (!std::strcmp(c, "verbose") && n == 3) {
