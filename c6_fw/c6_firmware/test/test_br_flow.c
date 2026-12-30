@@ -2,6 +2,46 @@
 #include <stdio.h>
 #include "br_flow.h"
 
+/* Media waits while the host has queued an L2CAP packet only in part. */
+static void host_packets(void)
+{
+    static const uint8_t lmp[2] = {0x07, 0x13};
+    static uint8_t pkt[4 + 700];
+    br_flow_host_t h = {0, 0};
+    int64_t t = 5000000000; /* later than 2^32 us */
+    assert(!br_flow_host_busy(&h, t));
+    for (unsigned frag = 17; frag <= 27; frag += 10) /* DM1, DH1 */
+        for (unsigned len = 0; len <= 700; ++len) {
+            const unsigned total = 4 + len;
+            pkt[0] = (uint8_t)len; pkt[1] = (uint8_t)(len >> 8); pkt[2] = 0x40; pkt[3] = 0;
+            for (unsigned off = 0; off < total; off += frag) {
+                const unsigned n = total - off < frag ? total - off : frag;
+                br_flow_host_queued(&h, off ? 1 : 2, pkt + off, n, t);
+                assert(br_flow_host_busy(&h, t) == (off + n < total));
+                br_flow_host_queued(&h, 3, lmp, 2, t + 60000); /* LMP between them changes nothing */
+                assert(br_flow_host_busy(&h, t + 99999) == (off + n < total));
+                assert(!br_flow_host_busy(&h, t + 100000));
+                t += 99999;
+            }
+        }
+    /* A fragment gets lost: media goes on after 100 ms, and the next packet of the host counts from its start. */
+    pkt[0] = 100; pkt[1] = 0;
+    br_flow_host_queued(&h, 2, pkt, 27, t);
+    br_flow_host_queued(&h, 1, pkt + 54, 27, t + 1000);
+    assert(br_flow_host_busy(&h, t + 100999) && !br_flow_host_busy(&h, t + 101000));
+    pkt[0] = 3;
+    br_flow_host_queued(&h, 2, pkt, 7, t + 2000);
+    assert(!br_flow_host_busy(&h, t + 2000));
+    /* A continuation without a start, more bytes than announced and a start without a length keep nobody waiting. */
+    br_flow_host_queued(&h, 1, pkt, 27, t);
+    assert(!br_flow_host_busy(&h, t));
+    br_flow_host_queued(&h, 2, pkt, 27, t);
+    assert(!br_flow_host_busy(&h, t));
+    pkt[0] = 100;
+    br_flow_host_queued(&h, 2, pkt, 1, t);
+    assert(!br_flow_host_busy(&h, t));
+}
+
 int main(void)
 {
     br_flow_t s;
@@ -31,6 +71,7 @@ int main(void)
     br_flow_reset(&s);
     assert(br_flow_allow(&s, true, 2));
     assert(br_flow_seqn(&s, false, 1) == 0);
+    host_packets();
     puts("BR flow control: PASS");
     return 0;
 }

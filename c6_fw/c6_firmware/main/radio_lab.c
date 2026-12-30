@@ -637,6 +637,7 @@ static volatile uint16_t s_fifo_last_tag;
  * L2CAP PDUs: an intervening LLID=2 would discard the media PDU being assembled
  * by the peer (Core Vol 2 Part B 6.6.2). The radio ISR remains lock-free. */
 static SemaphoreHandle_t s_fifo_write_mu;
+static br_flow_host_t s_host_l2; /* an L2CAP packet that the host has queued in part: media waits */
 static uint8_t s_mask[MASK_N][BR_FAST_PAYLOAD_BYTES];
 static volatile uint32_t s_mask_slot[MASK_N];
 static volatile uint32_t s_mask_fill;
@@ -845,6 +846,7 @@ static bool fifo_push(uint8_t type, uint8_t llid, const uint8_t *data, unsigned 
 	if (!s_fifo_write_mu) return false;
 	xSemaphoreTake(s_fifo_write_mu, portMAX_DELAY);
 	const bool ok = s_fifo_on && fifo_push_locked(type, llid, data, len);
+	if (ok) br_flow_host_queued(&s_host_l2, llid, data, len, esp_timer_get_time());
 	xSemaphoreGive(s_fifo_write_mu);
 	return ok;
 }
@@ -880,7 +882,8 @@ static void stream_task(void *unused)
 			const unsigned total = 4u + body, frags = (total + fl - 1u) / fl;
 			if (FIFO_N - fifo_count() < frags) { ++s_stream_full; vTaskDelay(1); continue; }
 			xSemaphoreTake(s_fifo_write_mu, portMAX_DELAY);
-			if (!s_stream_on || !s_fifo_on || FIFO_N - fifo_count() < frags) {
+			if (!s_stream_on || !s_fifo_on || FIFO_N - fifo_count() < frags ||
+			    br_flow_host_busy(&s_host_l2, esp_timer_get_time())) {
 				xSemaphoreGive(s_fifo_write_mu); vTaskDelay(1); continue;
 			}
 			pkt[0] = (uint8_t)body; pkt[1] = (uint8_t)(body >> 8); pkt[2] = (uint8_t)s_stream_dcid; pkt[3] = (uint8_t)(s_stream_dcid >> 8);
@@ -914,7 +917,8 @@ static void stream_task(void *unused)
 		const unsigned frags = (total + 26u) / 27u;
 		if (FIFO_N - fifo_count() < frags) { ++s_stream_full; vTaskDelay(1); continue; }
 		xSemaphoreTake(s_fifo_write_mu, portMAX_DELAY);
-		if (!s_stream_on || !s_fifo_on || FIFO_N - fifo_count() < frags) {
+		if (!s_stream_on || !s_fifo_on || FIFO_N - fifo_count() < frags ||
+		    br_flow_host_busy(&s_host_l2, esp_timer_get_time())) {
 			xSemaphoreGive(s_fifo_write_mu); vTaskDelay(1); continue;
 		}
 		pkt[0] = (uint8_t)body; pkt[1] = (uint8_t)(body >> 8); pkt[2] = (uint8_t)s_stream_dcid; pkt[3] = (uint8_t)(s_stream_dcid >> 8);
@@ -965,6 +969,7 @@ static void fifo_reset(bool on, uint8_t first_seqn)
 	s_tx_seqn = first_seqn & 1u; s_tx_inflight = 0; s_rx_arqn = 0;
 	s_rxv_state = 0; s_rx_acked_seqn = 0xFF;
 	br_flow_reset(&s_peer_flow);
+	s_host_l2.left = 0;
 	s_flow_stops = s_flow_goes = s_flow_blocked = 0;
 	s_fifo_tx = s_fifo_retx = s_fifo_acked = s_fifo_nomask = s_rx_nak = s_rx_ack = s_rx_hecfail = 0;
 	s_rx_verified = s_rx_verify_fail = s_rx_dup = s_rx_noreply = s_mask_us_max = s_mask_n = 0;
