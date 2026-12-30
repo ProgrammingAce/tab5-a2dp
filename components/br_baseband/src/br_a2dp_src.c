@@ -651,7 +651,8 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
             const uint16_t result = get16(d + 4);
             if (!c) continue;
             if (result == 0) { c->dcid = get16(d); ch_cfg_req(a, c->dcid); }
-            else if (result != 1) { a2_log(a, "L2CAP: connect refused %u", result); fail(a, "L2CAP connect refused"); }
+            else if (result == 1) c->connect_pending = 1;
+            else { a2_log(a, "L2CAP: connect refused %u", result); fail(a, "L2CAP connect refused"); }
         } else if (code == 0x04 && len >= 4) { /* configure request for one of our channels */
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d));
             for (size_t k = 4; c && k + 2 <= len;) {
@@ -666,7 +667,8 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
         } else if (code == 0x05 && len >= 6) { /* response to our configure request */
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d));
             const uint16_t result = get16(d + 4);
-            if (c && result != 4) {  /* 4 = pending: the final response follows */
+            if (c && result == 4) c->config_pending = 1;
+            else if (c) {
                 c->cfg_out = result == 0;
                 if (!c->cfg_out) { a2_log(a, "L2CAP: configuration result %u", result); fail(a, "L2CAP configuration refused"); }
             }
@@ -959,7 +961,12 @@ static int ssp_on(br_a2dp_t* a, uint8_t op, uint8_t ext, uint8_t tid, const uint
         else a->ssp_state = SSP_PEER_KEY;
         return 1;
     }
-    if (op == OP_ENCAP_HEADER) { a->peer_key_len = 0; lmp_accept(a, tid, OP_ENCAP_HEADER); return 1; }
+    if (op == OP_ENCAP_HEADER) {
+        a->peer_key_header = 1;
+        a->peer_key_len = 0;
+        lmp_accept(a, tid, OP_ENCAP_HEADER);
+        return 1;
+    }
     if (op == OP_ENCAP_PAYLOAD && n >= 16) {
         if (a->peer_key_len + 16u <= 48u) { memcpy(a->peer_key + a->peer_key_len, p, 16); a->peer_key_len += 16; }
         lmp_accept(a, tid, OP_ENCAP_PAYLOAD);
@@ -1119,6 +1126,25 @@ static void lmp_on(br_a2dp_t* a, const uint8_t* d, size_t n)
 }
 
 /* ---- public API ------------------------------------------------------------------------------------------------- */
+/* Several replies can advance a single state. Count only the operation we are
+ * waiting for, so unrelated traffic and repeated pending replies buy no time. */
+static uint8_t setup_progress(const br_a2dp_t* a)
+{
+    if (a->l2_state == L2_OFF && a->ssp_state == SSP_IDLE && a->auth_state == AU_IDLE)
+        return a->setup_sent + a->peer_setup;
+    if (a->ssp_state == SSP_KEY_PL) return a->ssp_chunk;
+    if (a->ssp_state == SSP_PEER_KEY) return a->peer_key_header + a->peer_key_len / 16;
+    if (a->av_state == AV_CAPS) return a->sep_i;
+
+    const br_a2dp_ch_t* c;
+    if (a->l2_state == L2_SIG_CONNECTING || a->l2_state == L2_WAIT_SINK) c = &a->sig;
+    else if (a->l2_state == L2_MEDIA_CONNECTING) c = &a->media;
+    else return 0;
+    if (!c->used) return 0;
+    if (!c->dcid) return c->connect_pending;
+    return 2 + c->cfg_in + (c->cfg_out ? 2 : c->config_pending);
+}
+
 void br_a2dp_init(br_a2dp_t* a, const br_a2dp_cfg_t* cfg, const br_a2dp_io_t* io)
 {
     memset(a, 0, sizeof *a);
@@ -1164,7 +1190,9 @@ void br_a2dp_poll(br_a2dp_t* a)
                           (uint32_t)a->l2_state << 4 | a->av_state;
     const int resting = a->had_stream && !a->resuming && (a->av_state == AV_IDLE || a->av_state == AV_CONFIGURED ||
                                                           a->av_state == AV_STREAMING || a->av_state == AV_SUSPENDING);
-    if (step != a->step || resting) {
+    const uint8_t progress = setup_progress(a);
+    if (step != a->step || resting || progress > a->progress) {
+        a->progress = progress;
         a->step = step;
         a->t_step = t;
     } else if (t - a->t_step > ANSWER_MS) {

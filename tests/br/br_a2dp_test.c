@@ -533,16 +533,35 @@ void run_a2dp_tests(void)
     CHECK(w.ev_suspended == 1 && !w.ev_failed);
     run(&w, &a, &s, 50000);
     CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "stopped answering"));
-    /* S7g: a slow sink isn't a silent one: its messages come 11 s apart, but the limit starts again with every step */
-    for (int pair = 0; pair < 2; ++pair) {
+    /* S7g: 24 s per reply takes longer than a minute across the key chunks and channel setup. */
+    for (int trial = 0; trial < 4; ++trial) {
+        const int pair = trial & 1;
         g_slow = 1;
+        g_aac_first = trial >= 2;
         scenario(pair, !pair, key, 0, 0, 0, pair, &w, &s, &a);
         for (int i = 0; i < 60; ++i) {
             w.to_src.hold = 0;
-            run(&w, &a, &s, 11000);
+            run(&w, &a, &s, trial >= 2 ? 24000 : 11000);
         }
         CHECK(w.ev_streaming == 1 && !w.ev_failed);
     }
+    /* S7h: the first pending response buys another minute. Repeating it cannot keep us waiting forever. */
+    g_slow = 1;
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    for (int i = 0; i < 60 && !a.sig.used; ++i) {
+        w.to_src.hold = 0;
+        run(&w, &a, &s, 3000);
+    }
+    CHECK(a.sig.used && !a.sig.dcid && !w.ev_failed);
+    w.to_src.hold = 1;
+    const uint8_t pending[] = {12, 0, 1, 0, 3, a.ident, 8, 0, 0, 0, 0x41, 0, 1, 0, 0, 0};
+    run(&w, &a, &s, 40000);
+    br_a2dp_rx(&a, 2, pending, sizeof pending);
+    run(&w, &a, &s, 40000);
+    CHECK(!w.ev_failed);
+    br_a2dp_rx(&a, 2, pending, sizeof pending);
+    run(&w, &a, &s, 21000);
+    CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "stopped answering"));
     /* S8: the sink reads our SDP record first (in 24-byte pieces): A2DP Source over AVDTP 1.3, then streams */
     g_sdp = 1;
     scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
