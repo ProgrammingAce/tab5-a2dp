@@ -10,10 +10,11 @@ class AudioProgress {
 public:
     void reset() { watching_ = false; }
 
-    // slots counts the slots we have sent in, missed those that got no readable reply.
+    // slots counts the slots we have sent in, missed those that got no readable reply. The C6 counts missed from 0
+    // again when it resets its FIFO, so a smaller number starts a new window like an ACK does.
     bool stalled(int64_t now_us, uint32_t acked, bool pending, uint32_t slots = 0, uint32_t missed = 0) {
         if (!pending) { reset(); return false; }
-        if (!watching_ || acked != acked_ || now_us < since_us_) {
+        if (!watching_ || acked != acked_ || static_cast<int32_t>(missed - missed_) < 0 || now_us < since_us_) {
             watching_ = true;
             acked_ = acked;
             since_us_ = now_us;

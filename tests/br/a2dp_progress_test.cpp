@@ -55,5 +55,15 @@ int main() {
     assert(!r.stalled(2050000, 7, true, 2640, 1640));
     assert(!r.stalled(4000000, 7, true, 4200, 1640));
     assert(r.stalled(4050000, 7, true, 4240, 1640) && !r.dropout(4240, 1640));
+    // The round that resumes the media still passes the counters from before the FIFO reset. After it, a headset that
+    // answers (0) isn't a dropout, and one that is gone (1) is.
+    for (int gone = 0; gone < 2; ++gone) {
+        a2dp_native::AudioProgress n;
+        assert(!n.stalled(0, 0, true, 100000, 5000));
+        assert(!n.stalled(50000, 0, true, 100040, gone ? 40 : 1));
+        assert(!n.stalled(2000000, 0, true, 101600, gone ? 1600 : 30));
+        assert(n.stalled(2050000, 0, true, 101640, gone ? 1640 : 31));
+        assert(n.dropout(101640, gone ? 1640 : 31) == (gone == 1));
+    }
     std::puts("A2DP media progress: PASS");
 }
