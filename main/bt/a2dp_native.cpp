@@ -980,6 +980,7 @@ void session_task(void*) {
     int bp_clean = 0;
     AudioProgress audio_progress;
     bool audio_stalled = false;
+    bool streamed = false;  // this link had a running stream: worth new reconnect attempts when it is lost
     int64_t suspend_wait_at = 0;  // our AVDTP SUSPEND is out and unanswered (us)
     int suspend_tries = 0;
     bool rate_switch = false;              // a stall taught a new sample rate: end the link and reconnect
@@ -1097,6 +1098,8 @@ void session_task(void*) {
             }
         }
         if (s->state == State::Streaming && q.have_acked) {
+            streamed = true;
+            audio_stalled = false;  // running again
             const uint32_t missed = q.rx_noreply + q.rx_hecfail;
             const bool stalled = audio_progress.stalled(esp_timer_get_time(), q.acked, q.head != q.tail, q.tx, missed);
             if (stalled && audio_progress.dropout(q.tx, missed)) {
@@ -1300,7 +1303,8 @@ void session_task(void*) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     cleanup_radio();
-    const bool lost = audio_stalled || !std::strncmp(s->status, "link lost", 9) || !std::strncmp(s->status, "headphones did not", 18);
+    const bool lost = (audio_stalled && !s->detach_reason) || !std::strncmp(s->status, "link lost", 9) ||
+                      !std::strncmp(s->status, "headphones did not", 18);
     if (std::strncmp(s->status, "failed", 6) && std::strncmp(s->status, "headphones", 10) && !lost && !q_retry)
         set_status("stopped");
     if (q_retry && !user_stop) {
@@ -1313,7 +1317,7 @@ void session_task(void*) {
         set_status("headphones still hold the last link: retrying in 12 s");
     }
     if (rate_switch && !user_stop) rate_switch_at = esp_timer_get_time() + 1000000LL;
-    if (auto_on && !user_stop && lost && was_connected) {  // unexpected loss of a working link: try again
+    if (auto_on && !user_stop && lost && streamed) {  // unexpected loss of a working link: try again
         if (reconnect_left <= 0) reconnect_left = 3;
         reconnect_at = esp_timer_get_time() + (audio_stalled ? 1 : 5) * 1000000LL;
     }
