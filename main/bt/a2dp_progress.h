@@ -10,21 +10,29 @@ class AudioProgress {
 public:
     void reset() { watching_ = false; }
 
-    bool stalled(int64_t now_us, uint32_t acked, bool pending) {
+    // slots counts the slots we have sent in, missed those that got no readable reply.
+    bool stalled(int64_t now_us, uint32_t acked, bool pending, uint32_t slots = 0, uint32_t missed = 0) {
         if (!pending) { reset(); return false; }
         if (!watching_ || acked != acked_ || now_us < since_us_) {
             watching_ = true;
             acked_ = acked;
             since_us_ = now_us;
+            slots_ = slots;
+            missed_ = missed;
             return false;
         }
         return now_us - since_us_ >= 2000000;
     }
 
+    // The reason for a stall: a headset that refuses media still answers, so when more than half of
+    // the replies since the last ACK are missing it is the radio. 41 % missing still carried media.
+    bool dropout(uint32_t slots, uint32_t missed) const { return missed - missed_ > (slots - slots_) / 2; }
+
 private:
     bool watching_ = false;
     uint32_t acked_ = 0;
     int64_t since_us_ = 0;
+    uint32_t slots_ = 0, missed_ = 0;
 };
 
 }  // namespace a2dp_native

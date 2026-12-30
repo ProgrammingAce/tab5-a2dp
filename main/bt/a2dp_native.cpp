@@ -513,6 +513,7 @@ void io_event(void*, int ev, const void* arg) {
         }
         s->suspend_local = false;
         s->suspended = true;
+        s->media_paused = false;  // a stalled stream needs an AVDTP START from here on, too
         set_status(s->sink_paused ? "connected; paused by the headphones" : "connected; idle (stream suspended)");
         break;
     default: break;
@@ -1096,7 +1097,14 @@ void session_task(void*) {
             }
         }
         if (s->state == State::Streaming && q.have_acked) {
-            if (audio_progress.stalled(esp_timer_get_time(), q.acked, q.head != q.tail)) {
+            const uint32_t missed = q.rx_noreply + q.rx_hecfail;
+            const bool stalled = audio_progress.stalled(esp_timer_get_time(), q.acked, q.head != q.tail, q.tx, missed);
+            if (stalled && audio_progress.dropout(q.tx, missed)) {
+                // Out of range for a moment: leave the stream alone, it goes on with the next ACK. The C6 ends the
+                // link after 5 s without any reply.
+                std::printf("A2DP no reply from the headphones for 2 s: radio dropout, stream kept\n");
+                audio_progress.reset();
+            } else if (stalled) {
                 audio_stalled = true;
                 audio_recovering = auto_on && !user_stop;
                 set_status("audio stalled (no packet ACK for 2 s)");

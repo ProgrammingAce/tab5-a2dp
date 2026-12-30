@@ -27,5 +27,33 @@ int main() {
     assert(p.stalled(2002000000, 100, true));
     // A fresh time origin does not inherit the previous deadline.
     assert(!p.stalled(0, 100, true));
+
+    // Why it stalled: 1600 slots go by in two seconds.
+    const struct { uint32_t slots, missed; bool dropout; } why[] = {
+        {1600, 1600, true},   // out of range
+        {1600, 1584, true},   // 90 % of the packets lost each way
+        {1600, 801, true},
+        {1600, 800, false},
+        {1600, 656, false},   // 41 % missing: such links carry media, so the headset refuses it
+        {1600, 0, false},     // answers every slot, takes no media
+        {0, 0, false},        // no counters: a stall as before
+    };
+    for (const auto& w : why) {
+        a2dp_native::AudioProgress f;
+        // Replies missed before the last ACK do not count, and the counters may wrap.
+        const uint32_t slots = 0xffffff00u, missed = 0xfffffff0u;
+        assert(!f.stalled(0, 1, true, slots - 5000, missed - 5000));
+        assert(!f.stalled(1000000, 2, true, slots, missed));
+        assert(f.stalled(3000000, 2, true, slots + w.slots, missed + w.missed));
+        assert(f.dropout(slots + w.slots, missed + w.missed) == w.dropout);
+    }
+    // A headset that refuses media right after a dropout is found by the next two seconds.
+    a2dp_native::AudioProgress r;
+    assert(!r.stalled(0, 7, true, 1000, 0));
+    assert(r.stalled(2000000, 7, true, 2600, 1600) && r.dropout(2600, 1600));
+    r.reset();
+    assert(!r.stalled(2050000, 7, true, 2640, 1640));
+    assert(!r.stalled(4000000, 7, true, 4200, 1640));
+    assert(r.stalled(4050000, 7, true, 4240, 1640) && !r.dropout(4240, 1640));
     std::puts("A2DP media progress: PASS");
 }
