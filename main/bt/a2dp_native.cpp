@@ -513,8 +513,8 @@ void io_event(void*, int ev, const void* arg) {
         }
         s->suspend_local = false;
         s->suspended = true;
-        s->media_paused = false;  // a stalled stream needs an AVDTP START from here on, too
         set_status(s->sink_paused ? "connected; paused by the headphones" : "connected; idle (stream suspended)");
+        s->media_paused = false;  // a stalled stream needs an AVDTP START from here on, too
         break;
     default: break;
     }
@@ -1273,9 +1273,9 @@ void session_task(void*) {
     while (enc_task) vTaskDelay(pdMS_TO_TICKS(10));
     if (was_connected) {
         lab("lab page stream 0 0 1 0");
-        if (audio_stalled) {
+        if (streamed && !s->detach_reason) {  // also without a stall: it may have begun less than 2 s ago
             const Connq q = connq();
-            if (q.ok && q.state == 4 && q.have_flow && q.payload_go) {
+            if (q.ok && q.state == 4 && q.have_flow && q.payload_go && q.head != q.tail) {
                 // Drop stale media before DETACH: otherwise it sits behind the
                 // very packet the peer will not ACK. Core Vol 2 Part B 7.6.2.2:
                 // flush with an empty continuation at the unacknowledged SEQN.
