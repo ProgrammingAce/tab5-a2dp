@@ -695,13 +695,15 @@ void run_a2dp_tests(void)
             {0x01, 0x15, 2, 20, 0xC3}, {0x31, 0x15, 2, 20, 0xC3}, {0x41, 0x15, 2, 20, 0xC4}, {0x20, 0x15, 2, 20, 0xC5},
             {0x23, 0x15, 2, 20, 0xC5}, {0x21, 0x05, 2, 20, 0xDD}, {0x21, 0x35, 2, 20, 0xDD}, {0x21, 0x11, 2, 20, 0xC7},
             {0x21, 0x1D, 2, 20, 0xC7}, {0x21, 0x14, 2, 20, 0xC9}, {0x21, 0x17, 2, 20, 0xC9}, {0x21, 0x15, 20, 19, 0xCD},
-            {0x21, 0x15, 21, 53, 0xCC}, {0x21, 0x15, 20, 53, 0} /* a maximum above ours does no harm */};
+            {0x21, 0x15, 21, 53, 0xCC}, {0x21, 0x15, 20, 53, 0} /* a maximum above ours does no harm */,
+            {0x21, 0x15, 20, 20, 0} /* only one bitpool to choose from */};
         msg_t r;
         for (g_silent_after = 10, a.sig.up = 0; !a.sig.up; ++g_silent_after) scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
         g_silent_after = 0;
         w.to_sink.head = w.to_sink.tail = 0;
         for (size_t i = 0; kind == 0 && i < sizeof set / sizeof set[0]; ++i) {
             const uint8_t q[] = {14, 0, 0x41, 0, 0x90, 3, 1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, set[i][0], set[i][1], set[i][2], set[i][3]};
+            a.have_config = 0; /* with one we would refuse the next */
             br_a2dp_rx(&a, 2, q, sizeof q);
             CHECK(q_pop(&w.to_sink, &r) && r.d[4] == (set[i][4] ? 0x93 : 0x92) && a.have_config == !set[i][4]);
             CHECK(!set[i][4] || (r.n == 8 && r.d[6] == 7 && r.d[7] == set[i][4]));
