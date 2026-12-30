@@ -35,6 +35,7 @@ static int q_pop(queue_t* q, msg_t* out)
 
 static int g_silent_after; /* option for scenario(): the sink goes silent after this many messages (0 = never) */
 static int g_aborts, g_slow; /* options for the next scenario(): sink_t.aborts, queue_t.slow */
+static int g_refuse, g_refusals; /* ... and those of sink_t */
 static uint32_t rng = 1;
 static void rnd(uint8_t* o, size_t n) { for (size_t i = 0; i < n; ++i) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; o[i] = (uint8_t)rng; } }
 
@@ -85,6 +86,9 @@ typedef struct {
     int wrong_key;     /* has another key (1), or none and leaves the source's au_rand unanswered (2) */
     int aac_first;     /* SEID 1 is an AAC endpoint (the source must move on to SEID 2) */
     int aborts;        /* configures the source, then aborts, and doesn't answer the source's own commands */
+    int refuse, refusals; /* refuses this command (bad state, or in use), or AVDTP channels (0x19), that many times */
+    int held;          /* its endpoints for SBC are in use, until the source aborts that many times or closes a channel */
+    int closed;        /* channels that the source has closed */
     int key_counter;   /* answers key size 16 with its own proposal */
     int suspend_once;  /* suspends the stream once it started; then expects the source's START */
     int ssp_skip;      /* pairing out of order: leaves out its public key (1), the confirm (2) or the number (3), sends its
@@ -198,6 +202,12 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
             const uint8_t* d = p + i + 4;
             i += 4u + len;
             if (code == 0x02) { /* source connects (passive sink) */
+                if (s->refuse == 0x19 && s->refusals) {
+                    const uint8_t r[8] = {0, 0, d[2], d[3], 4 /* no resources */, 0, 0, 0};
+                    --s->refusals;
+                    s_sig(s, 0x03, ident, r, 8);
+                    continue;
+                }
                 const uint16_t scid = (uint16_t)(d[2] | d[3] << 8);
                 const uint16_t mine = s->sig_src_cid ? 0x71 : 0x70;
                 if (!s->sig_src_cid) s->sig_src_cid = scid; else s->media_src_cid = scid;
@@ -211,6 +221,10 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
                 s->sdp_src_cid = (uint16_t)(d[0] | d[1] << 8);
                 const uint8_t c[8] = {d[0], d[1], 0, 0, 1, 2, 0xA0, 0x02};
                 s_sig(s, 0x04, ++s->ident, c, 8);
+            } else if (code == 0x06) {
+                CHECK(d[0] == 0x71 && d[2] == 0x42); /* only ever the media channel */
+                ++s->closed;
+                s->held = 0;
             } else if (code == 0x09) {
                 ++s->early_answers;
             } else if (code == 0x04 && d[0] == 0x60) {
@@ -264,8 +278,20 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
     if (cid != 0x70 || n < 2) return; /* AVDTP signaling on our CID 0x70 */
     const uint8_t label = p[0] >> 4, msg = p[0] & 3, signal = p[1] & 0x3F;
     if (msg == 0 && s->aborts) return;
+    if (msg == 0 && s->refusals && signal == s->refuse) {
+        const uint8_t r[2] = {1 << 2, s->refusals % 2 ? 0x31 : 0x13}; /* some name the endpoint or the category first */
+        const int one = signal <= 2 || signal == 6;
+        --s->refusals;
+        s_av(s, label, 3, signal, r + one, 2u - (unsigned)one);
+        return;
+    }
+    if (msg == 0 && signal == 10 && s->held) --s->held;
     if (msg == 0) { /* command from the source */
-        if (signal == 1) { const uint8_t r[4] = {1 << 2, 1 << 3 /* audio sink */, 2 << 2, 1 << 3}; s_av(s, label, 2, 1, r, 4); }
+        if (signal == 1) {
+            const int used = s->held ? 2 : 0;
+            const uint8_t r[4] = {(uint8_t)(1 << 2 | (s->aac_first ? 0 : used)), 1 << 3 /* audio sink */, (uint8_t)(2 << 2 | used), 1 << 3};
+            s_av(s, label, 2, 1, r, 4);
+        }
         else if (signal == 2 || signal == 12) {
             const int seid = p[2] >> 2;
             if (seid >= 1 && seid <= 2) ++s->caps_asked[seid];
@@ -449,6 +475,8 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
     s->wrong_key = wrong_key;
     w->to_src.limit = g_silent_after;
     s->aborts = g_aborts;
+    s->refuse = g_refuse; s->refusals = g_refusals;
+    g_refuse = g_refusals = 0;
     w->to_src.slow = g_slow;
     w->t = g_slow ? 0u - 60000u : 3600000; /* the clock runs since boot, not since the connection, and wraps */
     g_aborts = g_slow = 0;
@@ -586,7 +614,8 @@ void run_a2dp_tests(void)
     CHECK(br_a2dp_suspend(&a) == 1);
     run(&w, &a, &s, 70000);
     CHECK(!w.ev_failed && br_a2dp_suspend(&a) == 1);
-    /* ... and START also fails if the sink accepts it, but has closed the media channel before that */
+    /* ... and if the sink accepts START, but has closed the media channel before that, the stream is gone. The next START
+     * sets it up again */
     scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
     CHECK(br_a2dp_suspend(&a) == 1);
     run(&w, &a, &s, 1000);
@@ -594,7 +623,10 @@ void run_a2dp_tests(void)
     const uint8_t media_gone[] = {8, 0, 1, 0, 6, 0x55, 4, 0, 0x42, 0, 0x71, 0};
     br_a2dp_rx(&a, 2, media_gone, sizeof media_gone);
     run(&w, &a, &s, 70000);
-    CHECK(s.starts == 2 && w.ev_failed == 1 && w.ev_streaming == 1);
+    CHECK(s.starts == 2 && w.ev_suspended == 2 && w.ev_streaming == 1 && !w.ev_failed);
+    CHECK(br_a2dp_start(&a) == 1);
+    run(&w, &a, &s, 1000);
+    CHECK(s.starts == 3 && w.ev_streaming == 2 && br_a2dp_streaming(&a) && !w.ev_failed);
     /* S7d: the sink goes silent after each of its messages in turn: the source gives up after 60 s at every step, with
      * a saved key (sink passive, or opening AVDTP itself) and while pairing */
     int before_stream = 0;
@@ -658,6 +690,238 @@ void run_a2dp_tests(void)
     br_a2dp_rx(&a, 2, pending, sizeof pending);
     run(&w, &a, &s, 21000);
     CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "stopped answering"));
+    /* S7i: the sink refuses our first START: the stream stays suspended until the application or the sink starts it */
+    const uint8_t seid = 1 << 2, close_media[4] = {0x42, 0, 0x71, 0}, close_sig[4] = {0x41, 0, 0x70, 0};
+    for (int by_sink = 0; by_sink < 2; ++by_sink) {
+        g_refuse = 7; g_refusals = 1;
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        run(&w, &a, &s, 600000);
+        CHECK(w.ev_suspended == 1 && !w.ev_streaming && !w.ev_failed);
+        if (by_sink) s_av(&s, 9, 0, 7, &seid, 1);
+        else CHECK(br_a2dp_start(&a) == 1);
+        run(&w, &a, &s, 1000);
+        CHECK(w.ev_streaming == 1 && br_a2dp_streaming(&a) && !w.ev_failed);
+    }
+    /* S7j: the sink refuses our SUSPEND, because it has just accepted the one before (the application repeats it when the
+     * answer takes long), or has sent its own: the stream is suspended, and START is enough to go on */
+    for (int own = 0; own < 2; ++own) {
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        w.to_src.hold = 1;
+        if (own) s_av(&s, 9, 0, 9, &seid, 1);
+        else CHECK(br_a2dp_suspend(&a) == 1);
+        run(&w, &a, &s, 2000);
+        s.refuse = 9; s.refusals = 1;
+        CHECK(br_a2dp_suspend(&a) == 1 && br_a2dp_start(&a) == 0);
+        run(&w, &a, &s, 2000);
+        w.to_src.hold = 0;
+        run(&w, &a, &s, 1000);
+        CHECK(!s.refusals && w.ev_suspended == 1 && w.ev_streaming == 1 && !w.ev_failed);
+        CHECK(br_a2dp_start(&a) == 1);
+        run(&w, &a, &s, 1000);
+        CHECK(w.ev_streaming == 2 && s.starts == 2 && s.caps_asked[1] == 1 && !w.ev_failed);
+    }
+    /* S7k: the sink refuses our DISCOVER (1), our configuration (3) or our signaling channel (0x19), because it's setting
+     * up a stream itself. We let it go first and try again, but not for ever */
+    for (int k = 0; k < 9; ++k) {
+        static const int times[] = {1, 3, 4}, what[] = {1, 3, 0x19};
+        g_refuse = what[k % 3];
+        g_refusals = times[k / 3];
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        CHECK(!s.refusals && w.ev_streaming == (k < 6) && w.ev_failed == (k >= 6));
+        s_sig(&s, 0x06, ++s.ident, close_sig, 4);
+        run(&w, &a, &s, 100);
+        CHECK(w.ev_suspended == (k < 6)); /* after a failure the application hears nothing more */
+    }
+    /* ... the same if it closes the signaling channel (1) before anything is configured. OPEN and ABORT change nothing then:
+     * we still use the endpoint that it reports (0), or give up if that isn't SBC (2), or if it refuses for another reason
+     * than the state (3) */
+    for (int k = 0; k < 4; ++k) {
+        const uint8_t endpoint[2] = {1 << 2, 1 << 3}, unsupported = 0x19;
+        g_aborts = 1; /* our DISCOVER stays unanswered */
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        CHECK(br_a2dp_start(&a) == 0); /* no stream yet */
+        s.aborts = 0;
+        s.aac_first = k == 2;
+        s_av(&s, 8, 0, 6, &seid, 1);
+        s_av(&s, 9, 0, 10, &seid, 1);
+        if (k == 1) { s_sig(&s, 0x06, ++s.ident, close_sig, 4); s.sig_src_cid = 0; }
+        else if (k == 3) s_av(&s, a.label, 3, 1, &unsupported, 1);
+        else s_av(&s, a.label, 2, 1, endpoint, 2);
+        run(&w, &a, &s, 5000);
+        CHECK(w.ev_streaming == (k < 2) && !w.ev_suspended && w.ev_failed == (k > 1));
+    }
+    /* S7l: the sink closes (8) or aborts (10) the stream, or closes its media channel (0) or both channels (1), while the
+     * stream runs or is suspended. We leave it at that until the application wants the stream back */
+    static const uint8_t play_status[] = {18, 0, 0x44, 0, 0x10, 0x11, 0x0e, 0x03, 0x48, 0x00, 0x00, 0x19, 0x58, 0x31, 0,
+                                          0, 5, 0x01, 0, 0, 0, 0};
+    for (int k = 0; k < 8; ++k) {
+        static const uint8_t ways[] = {8, 10, 0, 1};
+        const uint8_t way = ways[k / 2];
+        scenario(0, 1, key, 0, k % 2, 0, 0, &w, &s, &a);
+        for (int i = 0; i < 3; ++i) br_a2dp_rx(&a, 2, pause_key[i], 4u + pause_key[i][0]); /* its remote controls ... */
+        br_a2dp_rx(&a, 2, play_status, sizeof play_status);
+        if (k % 2) CHECK(br_a2dp_suspend(&a) == 1);
+        run(&w, &a, &s, 1000);
+        if (way > 1) { s_av(&s, 9, 0, way, &seid, 1); s.held = 1; /* it waits for us to close the media channel */ }
+        else s_sig(&s, 0x06, ++s.ident, close_media, 4);
+        if (way == 1) { s_sig(&s, 0x06, ++s.ident, close_sig, 4); s.sig_src_cid = 0; }
+        else s_av(&s, 9, 0, 7, &seid, 1); /* START comes too late */
+        run(&w, &a, &s, 600000);
+        CHECK(w.ev_suspended == 1 && w.ev_streaming == 1 && s.starts == 1 && !w.ev_failed);
+        CHECK(s.avrcp_changed == 2 && (way != 1 || !s.sig_src_cid)); /* ... know that it's paused */
+        CHECK(br_a2dp_start(&a) == 1);
+        run(&w, &a, &s, 1000);
+        CHECK(w.ev_streaming == 2 && br_a2dp_streaming(&a) && s.starts == 2 && !w.ev_failed);
+        CHECK(s.closed == (way > 1));
+    }
+    /* S7m: ... or until the sink sets it up again itself. It opens the channels then and would refuse ours. The old media
+     * channel is still open (0) or closed in the middle of it (1), or the signaling channel is a new one too (2) */
+    const uint8_t open_sig[4] = {0x19, 0, 0x70, 0};
+    for (int kind = 0; kind < 3; ++kind) {
+        scenario(0, 1, key, 0, 1, 0, 0, &w, &s, &a);
+        s.refuse = 0x19; s.refusals = 99;
+        w.to_src.slow = 1;
+        if (kind < 2) {
+            s_av(&s, 9, 0, 8, &seid, 1);
+            s_av(&s, 1, 0, 1, NULL, 0);
+        } else {
+            s_sig(&s, 0x06, ++s.ident, close_media, 4);
+            s_sig(&s, 0x06, ++s.ident, close_sig, 4);
+            s.av_step = s.sig_up_in = s.sig_up_out = 0;
+            s_sig(&s, 0x02, ++s.ident, open_sig, 4);
+        }
+        for (int i = 0; i < 30; ++i) {
+            w.to_src.hold = 0;
+            run(&w, &a, &s, 100);
+            if (kind == 1 && a.have_config && !a.t_need_media) br_a2dp_rx(&a, 2, media_gone, sizeof media_gone);
+            if (kind < 2 ? a.have_config : s.av_step) CHECK(br_a2dp_start(&a) == 1); /* the application wants it back too */
+        }
+        CHECK(w.ev_suspended == 1 && w.ev_streaming == 2 && br_a2dp_streaming(&a) && s.starts == 2 && !w.ev_failed);
+        CHECK(!s.caps_asked[1] && s.refusals == 99 && s.closed == !kind);
+    }
+    /* ... or it only opens the signaling channel, just when the application wants the stream back */
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    s_sig(&s, 0x06, ++s.ident, close_media, 4);
+    s_sig(&s, 0x06, ++s.ident, close_sig, 4);
+    run(&w, &a, &s, 100);
+    CHECK(w.ev_suspended == 1 && br_a2dp_start(&a) == 1);
+    s_sig(&s, 0x02, ++s.ident, open_sig, 4);
+    run(&w, &a, &s, 5000);
+    CHECK(w.ev_streaming == 2 && br_a2dp_streaming(&a) && !w.ev_failed);
+    /* ... or it takes longer than 3 s to open its media channel, and refuses ours meanwhile: we wait another 3 s (0). It may
+     * put both into one packet (1) */
+    for (int k = 0; k < 2; ++k) {
+        for (g_silent_after = 1; g_silent_after < 100; ++g_silent_after) {
+            scenario(0, 1, key, 0, 1, 0, 0, &w, &s, &a);
+            if (a.t_need_media) break;
+        }
+        g_silent_after = w.to_src.limit = 0;
+        const uint8_t refuse_open[] = {3, a.ident, 8, 0, 0, 0, 0x42, 0, 2, 0, 0, 0, 2, 0x55, 4, 0, 0x19, 0, 0x71, 0};
+        s.refuse = 0x19; s.refusals = 9;
+        s_av(&s, 9, 0, 7, &seid, 1); /* START comes too early */
+        s_l2(&s, 1, refuse_open, k ? 20 : 12);
+        run(&w, &a, &s, 2900);
+        if (!k) s_l2(&s, 1, refuse_open + 12, 8);
+        run(&w, &a, &s, 1000);
+        CHECK(w.ev_streaming == 1 && br_a2dp_streaming(&a) && s.refusals == 9 && !s.closed && !w.ev_failed);
+    }
+    /* If it accepts our media channel after its ABORT, when we have given that one up, we close it: the next one works */
+    for (g_silent_after = 1; g_silent_after < 100; ++g_silent_after) {
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        if (a.media.used) break;
+    }
+    g_silent_after = w.to_src.limit = 0;
+    const uint8_t accept_media[8] = {0x71, 0, 0x42, 0, 0, 0, 0, 0};
+    s_av(&s, 9, 0, 10, &seid, 1);
+    run(&w, &a, &s, 100);
+    CHECK(w.ev_suspended == 1 && br_a2dp_start(&a) == 1);
+    s_sig(&s, 0x03, a.ident, accept_media, 8);
+    run(&w, &a, &s, 1000);
+    CHECK(s.closed == 1 && w.ev_streaming == 1 && br_a2dp_streaming(&a) && !w.ev_failed);
+    /* It opens the signaling channel again after it closed both, and then says nothing (0), or it configures us and aborts
+     * that, without (1) and with a br_a2dp_start() before (2). It may be playing for another device: nothing starts by
+     * itself, and the connection stays */
+    for (int kind = 0; kind < 3; ++kind) {
+        static const uint8_t set_config[] = {1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, 0x21, 0x15, 2, 20};
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        s_sig(&s, 0x06, ++s.ident, close_media, 4);
+        s_sig(&s, 0x06, ++s.ident, close_sig, 4);
+        run(&w, &a, &s, 100);
+        if (kind == 2) CHECK(br_a2dp_start(&a) == 1);
+        s_sig(&s, 0x02, ++s.ident, open_sig, 4);
+        run(&w, &a, &s, 1000);
+        if (kind) s_av(&s, 3, 0, 3, set_config, sizeof set_config);
+        s.aborts = 1;
+        run(&w, &a, &s, 100);
+        s.aborts = 0;
+        run(&w, &a, &s, 70000);
+        CHECK(w.ev_suspended == (kind == 2 ? 2 : 1) && w.ev_streaming == 1 && s.starts == 1 && !w.ev_failed);
+        CHECK(br_a2dp_start(&a) == 1);
+        run(&w, &a, &s, 5000);
+        CHECK(w.ev_streaming == 2 && br_a2dp_streaming(&a) && !w.ev_failed);
+    }
+    /* S7n: the application wants the stream back, and calls br_a2dp_start() again and again, but the sink refuses a step
+     * of the set-up: the connection stays. Then the sink has no free endpoint for SBC. If it's our last stream that is
+     * still configured there, we abort it, up to three times per attempt. In the end the stream runs again */
+    static const struct { uint8_t refuse, times, close_all, ours; } step[] = {
+        {1, 4, 0, 1}, {2, 8, 0, 0}, {3, 4, 0, 0}, {6, 1, 0, 1}, {7, 1, 0, 0}, {0x19, 1, 0, 1}, {0x19, 4, 1, 0}};
+    for (size_t k = 0; k < sizeof step / sizeof step[0]; ++k) {
+        g_aac_first = k % 2;
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        s_sig(&s, 0x06, ++s.ident, close_media, 4);
+        if (step[k].close_all) { s_sig(&s, 0x06, ++s.ident, close_sig, 4); s.sig_src_cid = 0; }
+        run(&w, &a, &s, 1000);
+        s.refuse = step[k].refuse; s.refusals = step[k].times;
+        int calls = 0;
+        for (; calls < 300 && w.ev_suspended == 1; ++calls) {
+            CHECK(br_a2dp_start(&a) == 1);
+            run(&w, &a, &s, 100);
+        }
+        CHECK(!s.refusals && w.ev_suspended == 2 && (calls > 40) == (step[k].times >= 4)); /* the sink may go first */
+        run(&w, &a, &s, 600000);
+        CHECK(w.ev_suspended == 2 && w.ev_streaming == 1 && !w.ev_failed);
+        s.held = 4;
+        CHECK(br_a2dp_start(&a) == 1);
+        run(&w, &a, &s, 12000);
+        if (step[k].refuse != 7) { /* after a refused START the stream is still open */
+            CHECK(w.ev_suspended == 3 && w.ev_streaming == 1 && s.held == (step[k].ours ? 1 : 4));
+            if (!step[k].ours) s.held = 0;
+            s.refusals = step[k].refuse == 3;
+            CHECK(br_a2dp_start(&a) == 1);
+            run(&w, &a, &s, 6000);
+        }
+        CHECK(w.ev_streaming == 2 && br_a2dp_streaming(&a) && !w.ev_failed);
+    }
+    /* After its own CLOSE (0) or ABORT (1), an endpoint in use belongs to another device: we leave it alone */
+    for (int kind = 0; kind < 2; ++kind) {
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        s_av(&s, 9, 0, kind ? 10 : 8, &seid, 1);
+        s_sig(&s, 0x06, ++s.ident, close_media, 4);
+        run(&w, &a, &s, 100);
+        s.held = 4;
+        CHECK(w.ev_suspended == 1 && br_a2dp_start(&a) == 1);
+        run(&w, &a, &s, 12000);
+        CHECK(s.held == 4 && w.ev_streaming == 1 && !w.ev_failed);
+    }
+    /* S7o: what doesn't fit the state changes nothing: answers and a disconnection request that come too late, OPEN and
+     * RECONFIGURE while the stream runs, OPEN while it's suspended, and START and SUSPEND once its channel is closed */
+    static const uint8_t late[][16] = {{8, 0, 1, 0, 6, 0x55, 4, 0, 0x42, 0, 0x99, 0}, {3, 0, 0x41, 0, 0x93, 0, 0x31},
+                                       {12, 0, 1, 0, 3, 0x55, 8, 0, 0, 0, 0x42, 0, 4, 0, 0, 0}, {4, 0, 0x41, 0, 0x93, 3, 7, 0x31}};
+    static const uint8_t refusal[][8] = {{3, 0, 0x70, 0, 0x93, 6, 0x31}, {4, 0, 0x70, 0, 0x93, 5, 7, 0x31}, {3, 0, 0x70, 0, 0x93, 6, 0x31},
+                                         {4, 0, 0x70, 0, 0x93, 7, 1 << 2, 0x31}, {4, 0, 0x70, 0, 0x93, 9, 1 << 2, 0x31}};
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    for (int i = 0; i < 4; ++i) br_a2dp_rx(&a, 2, late[i], 4u + late[i][0]);
+    for (int i = 0; i < 5; ++i) {
+        const uint8_t cmd[] = {3, 0, 0x41, 0, 0x90, refusal[i][5], 1 << 2};
+        msg_t m;
+        if (i == 2) CHECK(br_a2dp_suspend(&a) == 1);
+        if (i == 3) br_a2dp_rx(&a, 2, media_gone, sizeof media_gone);
+        run(&w, &a, &s, 1000);
+        br_a2dp_rx(&a, 2, cmd, sizeof cmd);
+        CHECK(q_pop(&w.to_sink, &m) && m.n == 4 + refusal[i][0] && !memcmp(m.d, refusal[i], m.n));
+        run(&w, &a, &s, 1000);
+        CHECK(br_a2dp_streaming(&a) == (i < 2) && w.ev_suspended == (i >= 2) && w.ev_streaming == 1 && s.starts == 1 && !w.ev_failed);
+    }
     /* S8: the sink reads our SDP record first (in 24-byte pieces): A2DP Source over AVDTP 1.3, then streams */
     g_sdp = 1;
     scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);

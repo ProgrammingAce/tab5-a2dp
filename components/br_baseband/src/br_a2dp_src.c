@@ -61,6 +61,7 @@ enum { AV_IDLE, AV_DISCOVER, AV_CAPS, AV_CONFIGURE, AV_OPEN, AV_CONFIGURED, AV_N
 #define INT_SEID 1
 #define AVCTP_CID 0x0044
 #define AVCTP_PID_AVRCP 0x110E
+#define MAX_RETRIES 3 /* after the sink has cut our set-up short: it may have been setting up a stream itself */
 #define ANSWER_MS 60000 /* twice the LMP response timeout (Core Vol 2 Part C 2.4.1), and the least a sink may take after
                          * it answered an L2CAP request with "pending" (Vol 3 Part A 6.2.2) */
 
@@ -398,6 +399,59 @@ static const uint8_t* find_cat(const uint8_t* p, size_t n, uint8_t cat, size_t* 
 static void l2_progress(br_a2dp_t* a);
 static void avrcp_play_changed(br_a2dp_t* a);
 
+/* The stream is gone until the sink or the application sets it up again. We don't do that on our own, because the sink
+ * may have moved to another device. released = the sink let go of its endpoint too. */
+static void stream_gone(br_a2dp_t* a, int released)
+{
+    if (a->failed) return;
+    /* the application knows already that a suspended stream doesn't play, and may start it later as before */
+    const int tell = a->resuming || (a->av_state >= AV_OPEN && !(a->av_state == AV_CONFIGURED && a->had_stream));
+    /* only before the first stream br_a2dp_poll() still goes on if the sink does nothing (L2_SIGNALING_ACP) */
+    if (a->l2_state > (a->had_stream ? L2_SIGNALING : L2_SIGNALING_ACP)) a->l2_state = L2_SIGNALING;
+    if (a->av_state >= AV_OPEN) { a->had_stream = 1; a->held_seid = a->sink_seid; }
+    if (released) a->held_seid = 0;
+    a->have_config = a->peer_int = a->resuming = 0;
+    a->t_need_media = 0;
+    a->av_state = AV_IDLE;
+    if (!tell) return;
+    if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_SUSPENDED, NULL);
+    avrcp_play_changed(a);
+}
+/* The sink refused our set-up. Once there has been a stream, that is no reason to end the connection. */
+static void refused(br_a2dp_t* a, const char* why)
+{
+    if (a->had_stream) {
+        a2_log(a, "no new stream: %s", why);
+        stream_gone(a, 0);
+        return;
+    }
+    a->av_state = AV_FAIL;
+    fail(a, why);
+}
+/* The sink goes first. If it does nothing for 3 s, br_a2dp_poll() sends our DISCOVER again. */
+static void sink_first(br_a2dp_t* a)
+{
+    a->have_config = 0;
+    a->av_state = AV_IDLE;
+    a->l2_state = L2_SIGNALING_ACP;
+    a->t_sig_up = now(a);
+}
+/* The sink refused or closed the signaling channel. It goes first here too, then br_a2dp_poll() opens one again. */
+static void no_signaling(br_a2dp_t* a, const char* why)
+{
+    a->l2_state = L2_WAIT_SINK;
+    a->t_l2_start = now(a);
+    if (a->retries++ >= MAX_RETRIES) refused(a, why);
+}
+/* Closes the media channel of the last stream, if the sink has left it open. */
+static void media_drop(br_a2dp_t* a)
+{
+    uint8_t d[4];
+    put16(d, a->media.dcid); put16(d + 2, a->media.scid);
+    if (a->media.used && a->media.dcid) sig(a, 0x06, next_ident(a), d, 4);
+    a->media.used = a->media.up = 0;
+}
+
 static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
 {
     if (n < 2) return;
@@ -442,29 +496,40 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             return;
         }
         case SIG_OPEN:
-            if (!a->have_config) break;
+            if (a->av_state != AV_CONFIGURED || a->t_need_media) {  /* not configured, or open already */
+                const uint8_t e = 0x31;
+                av_send(a, label, AV_REJECT, signal, &e, 1);
+                return;
+            }
             a->av_state = AV_NEED_MEDIA;
             av_send(a, label, AV_ACCEPT, signal, NULL, 0);
             l2_progress(a);
             return;
         case SIG_START:
-            if (!a->have_config) break;
-            av_send(a, label, AV_ACCEPT, signal, NULL, 0);
-            a->av_state = AV_STREAMING;
-            l2_progress(a);
-            return;
         case SIG_SUSPEND:
-        case SIG_CLOSE:
-        case SIG_ABORT:
+            if (!a->t_need_media || !a->media.up) {  /* not open */
+                const uint8_t e[2] = {INT_SEID << 2, 0x31};
+                av_send(a, label, AV_REJECT, signal, e, 2);
+                return;
+            }
             av_send(a, label, AV_ACCEPT, signal, NULL, 0);
-            if (signal != SIG_SUSPEND) a->have_config = 0;
-            a->av_state = signal == SIG_SUSPEND ? AV_CONFIGURED : AV_IDLE;
+            if (signal == SIG_START) {
+                a->av_state = AV_STREAMING;
+                l2_progress(a);
+                return;
+            }
+            a->av_state = AV_CONFIGURED;
             a->resuming = 0;
             a->resume_at = 0;  /* the sink paused: stay suspended until it or the application starts the stream */
             a->had_stream = 1; /* ... however long that takes */
             if (a->l2_state == L2_STREAMING) a->l2_state = L2_SIGNALING;
             if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_SUSPENDED, NULL);
             avrcp_play_changed(a);
+            return;
+        case SIG_CLOSE:
+        case SIG_ABORT:
+            av_send(a, label, AV_ACCEPT, signal, NULL, 0);
+            if (a->av_state >= AV_OPEN) stream_gone(a, 1);
             return;
         case SIG_GET_CONFIG:
             if (a->have_config && pn && (p[0] >> 2) == INT_SEID) {
@@ -475,7 +540,7 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             }
             { const uint8_t e = 0x12; av_send(a, label, AV_REJECT, signal, &e, 1); }  /* BAD_ACP_SEID */
             return;
-        case SIG_RECONFIG:
+        case SIG_RECONFIG: { const uint8_t e[2] = {CAT_CODEC, 0x31}; av_send(a, label, AV_REJECT, signal, e, 2); return; }
         case SIG_SECURITY: { const uint8_t e = 0x31; av_send(a, label, AV_REJECT, signal, &e, 1); return; }
         default: break;
         }
@@ -483,9 +548,14 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
         return;
     }
     if (msg != AV_ACCEPT) {
-        if (signal == SIG_START && a->av_state == AV_STREAMING) return;
-        if (signal == SIG_START && a->resuming) {  /* still busy (a call, another source): stays suspended */
+        /* Only the answer that we wait for counts: the sink's own START, SUSPEND, CLOSE or ABORT may have been faster. */
+        static const uint8_t awaited[] = {
+            [AV_DISCOVER] = SIG_DISCOVER, [AV_CAPS] = SIG_GET_CAPS, [AV_CONFIGURE] = SIG_SET_CONFIG, [AV_OPEN] = SIG_OPEN,
+            [AV_STARTING] = SIG_START, [AV_SUSPENDING] = SIG_SUSPEND};
+        if (!signal || signal != awaited[a->av_state]) return;
+        if (signal == SIG_START) {  /* busy (a call, another source), or it wants to start itself: stays suspended */
             a->resuming = 0;
+            a->had_stream = 1;
             a->av_state = AV_CONFIGURED;
             a->l2_state = L2_SIGNALING;
             a->resume_at = 0;
@@ -504,10 +574,12 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             av_cmd(a, SIG_GET_CAPS, &s, 1);
             return;
         }
-        if (a->peer_int && (signal == SIG_DISCOVER || signal == SIG_GET_CAPS || signal == SIG_SET_CONFIG)) return;
         a2_log(a, "AVDTP: signal %u rejected (msg %u)", signal, msg);
-        a->av_state = AV_FAIL;
-        fail(a, "AVDTP command rejected");
+        /* in use or bad state: probably both sides set up a stream at once (AVDTP 1.3 9.11) */
+        if (signal != SIG_OPEN && pn && (p[pn - 1] == 0x13 || p[pn - 1] == 0x31) && a->retries++ < MAX_RETRIES)
+            sink_first(a);
+        else
+            refused(a, "AVDTP command rejected");
         return;
     }
     if (a->peer_int && (signal == SIG_DISCOVER || signal == SIG_GET_CAPS || signal == SIG_GET_ALL_CAPS)) return;
@@ -516,9 +588,16 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
         a->sep_n = 0; a->sep_i = 0;
         for (size_t i = 0; i + 1 < pn && a->sep_n < sizeof a->sep_cand; i += 2) {
             const uint8_t seid = p[i] >> 2, in_use = (p[i] >> 1) & 1u, media = p[i + 1] >> 4, tsep = (p[i + 1] >> 3) & 1u;
+            if (seid == a->held_seid && !in_use) a->held_seid = 0;
+            else if (seid && seid == a->held_seid && a->retries++ < MAX_RETRIES) {  /* still configured for our last stream */
+                const uint8_t s = (uint8_t)(seid << 2);
+                av_cmd(a, SIG_ABORT, &s, 1);
+                sink_first(a);
+                return;
+            }
             if (tsep == 1 && media == 0 && !in_use) a->sep_cand[a->sep_n++] = seid;
         }
-        if (!a->sep_n) { a->av_state = AV_FAIL; fail(a, "no audio sink endpoint"); return; }
+        if (!a->sep_n) { refused(a, "no audio sink endpoint"); return; }
         a->sink_seid = a->sep_cand[0];
         a->av_state = AV_CAPS;
         const uint8_t s = (uint8_t)(a->sink_seid << 2);
@@ -534,6 +613,7 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
                 av_cmd(a, SIG_GET_CAPS, &s, 1);
                 return;
             }
+            if (a->had_stream) { stream_gone(a, 0); return; } /* like refused() */
             a->av_state = AV_FAIL;
             fail(a, "sink has no SBC");
             return;
@@ -580,7 +660,7 @@ static void l2_progress(br_a2dp_t* a)
     if (a->sig.up && (a->l2_state == L2_SIG_CONNECTING || a->l2_state == L2_WAIT_SINK)) {
         a->t_sig_up = t;
         if (a->sig.incoming) {
-            a->l2_state = L2_SIGNALING_ACP;
+            a->l2_state = a->had_stream && !a->resuming ? L2_SIGNALING : L2_SIGNALING_ACP;  /* see stream_gone() */
             a2_log(a, "L2CAP: sink opened AVDTP signaling; waiting for its configuration");
         } else {
             a->l2_state = L2_SIGNALING;
@@ -588,7 +668,10 @@ static void l2_progress(br_a2dp_t* a)
             av_cmd(a, SIG_DISCOVER, NULL, 0);
         }
     }
-    if (a->av_state == AV_NEED_MEDIA && !a->t_need_media) a->t_need_media = t ? t : 1;
+    if (a->av_state == AV_NEED_MEDIA && !a->t_need_media) {
+        media_drop(a);
+        a->t_need_media = t ? t : 1;
+    }
     if (a->av_state == AV_NEED_MEDIA && !a->media.used && !a->peer_int) {
         a->l2_state = L2_MEDIA_CONNECTING;
         ch_connect(a, &a->media, MEDIA_SCID);
@@ -654,10 +737,19 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
         } else if (code == 0x03 && len >= 8) { /* connection response */
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d + 2));
             const uint16_t result = get16(d + 4);
-            if (!c) continue;
+            if (!c) {  /* we have given it up in the meantime: close it, or the sink refuses the next one */
+                if (result == 0) sig(a, 0x06, next_ident(a), d, 4);
+                continue;
+            }
             if (result == 0) { c->dcid = get16(d); ch_cfg_req(a, c->dcid); }
             else if (result == 1) c->connect_pending = 1;
-            else { a2_log(a, "L2CAP: connect refused %u", result); fail(a, "L2CAP connect refused"); }
+            else if (!c->dcid) {
+                a2_log(a, "L2CAP: connect refused %u", result);
+                c->used = 0;
+                if (c == &a->sig) no_signaling(a, "L2CAP connect refused");  /* both sides may have asked at once */
+                else if (a->peer_int) a->t_need_media = now(a);  /* it opens the channel itself: another 3 s */
+                else refused(a, "L2CAP connect refused");
+            }
         } else if (code == 0x04 && len >= 4) { /* configure request for one of our channels */
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d));
             for (size_t k = 4; c && k + 2 <= len;) {
@@ -689,14 +781,12 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
         } else if (code == 0x06 && len >= 4) { /* disconnection request */
             sig(a, 0x07, ident, d, 4);
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d));
-            if (c) {
+            if (c && c->dcid == get16(d + 2)) {  /* otherwise it means an earlier one (Core Vol 3 Part A 4.6) */
                 c->up = 0;
                 a2_log(a, "L2CAP: sink disconnected channel 0x%04X", c->scid);
-                if (c == &a->media && a->l2_state == L2_STREAMING) {
-                    a->l2_state = L2_SIGNALING;
-                    if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_SUSPENDED, NULL);
-                }
                 c->used = 0;
+                if (c == &a->media && a->t_need_media) stream_gone(a, 0);
+                if (c == &a->sig) { stream_gone(a, 1); no_signaling(a, "the sink closed AVDTP"); }
             }
         }
     }
@@ -1229,7 +1319,8 @@ void br_a2dp_poll(br_a2dp_t* a)
         else if (!a->key_ok && a->cfg.pair && a->ssp_state == SSP_IDLE) ssp_start(a);
         else if (!a->key_ok && !a->cfg.pair && a->ssp_state == SSP_IDLE) { fail(a, "no link key and pairing off"); return; }
     }
-    if (a->l2_state == L2_WAIT_SINK && !a->sig.used && t - a->t_l2_start > a->cfg.avdtp_passive_ms) {
+    if (a->l2_state == L2_WAIT_SINK && !a->sig.used && (!a->had_stream || a->resuming) &&
+        t - a->t_l2_start > a->cfg.avdtp_passive_ms) {
         a->l2_state = L2_SIG_CONNECTING;
         ch_connect(a, &a->sig, SIG_SCID);
     }
@@ -1273,10 +1364,21 @@ int br_a2dp_suspend(br_a2dp_t* a)
 
 int br_a2dp_start(br_a2dp_t* a)
 {
-    if (a->av_state == AV_STREAMING || a->av_state == AV_STARTING) return 1;
-    if (a->av_state != AV_CONFIGURED || !a->have_config || !a->media.up || !a->sig.up) return 0;
+    if (a->av_state == AV_STREAMING || a->av_state == AV_STARTING || a->resuming) return 1;
+    if (!a->had_stream || a->av_state == AV_SUSPENDING) return 0;
+    a->retries = 0;
     a->resume_at = 0;
     a->resuming = 1;
+    if (a->av_state != AV_CONFIGURED || !a->t_need_media) {
+        /* Set it up again, unless the sink does. br_a2dp_poll() goes on if the signaling channel is closed or new. */
+        if (a->av_state != AV_IDLE) return 1;
+        media_drop(a);
+        if (a->l2_state != L2_SIGNALING) return 1;
+        a->av_state = AV_DISCOVER;
+        a2_log(a, "AVDTP: setting the stream up again");
+        av_cmd(a, SIG_DISCOVER, NULL, 0);
+        return 1;
+    }
     a->av_state = AV_STARTING;
     a->l2_state = L2_STARTING;
     a2_log(a, "AVDTP: starting the suspended stream");
