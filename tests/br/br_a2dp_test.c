@@ -13,19 +13,28 @@
 /* ---- harness ---------------------------------------------------------------------------------------------------- */
 typedef struct { uint8_t llid, len; uint8_t d[700]; uint16_t n; } msg_t;
 #define QN 256
-typedef struct { msg_t m[QN]; int head, tail; } queue_t;
+typedef struct {
+    msg_t m[QN];
+    int head, tail;
+    int limit;      /* goes silent after that many (0 = never) */
+    int slow, hold; /* slow: holds the rest back after each message, until the test clears hold */
+} queue_t;
 static void q_push(queue_t* q, uint8_t llid, const uint8_t* d, size_t n)
 {
+    if (q->limit && q->tail >= q->limit) return;
     msg_t* m = &q->m[q->tail++ % QN];
     m->llid = llid; m->n = (uint16_t)n; memcpy(m->d, d, n);
 }
 static int q_pop(queue_t* q, msg_t* out)
 {
-    if (q->head == q->tail) return 0;
+    if (q->head == q->tail || q->hold) return 0;
     *out = q->m[q->head++ % QN];
+    q->hold = q->slow;
     return 1;
 }
 
+static int g_silent_after; /* option for scenario(): the sink goes silent after this many messages (0 = never) */
+static int g_aborts, g_slow; /* options for the next scenario(): sink_t.aborts, queue_t.slow */
 static uint32_t rng = 1;
 static void rnd(uint8_t* o, size_t n) { for (size_t i = 0; i < n; ++i) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; o[i] = (uint8_t)rng; } }
 
@@ -75,6 +84,7 @@ typedef struct {
     int sink_int;      /* opens AVDTP itself: once the link is encrypted (1), or also right after the setup (2) */
     int wrong_key;     /* has another key (1), or none and leaves the source's au_rand unanswered (2) */
     int aac_first;     /* SEID 1 is an AAC endpoint (the source must move on to SEID 2) */
+    int aborts;        /* configures the source, then aborts, and doesn't answer the source's own commands */
     int key_counter;   /* answers key size 16 with its own proposal */
     int suspend_once;  /* suspends the stream once it started; then expects the source's START */
     int ssp_skip;      /* pairing out of order: leaves out its public key (1), the confirm (2) or the number (3), sends its
@@ -253,6 +263,7 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
     }
     if (cid != 0x70 || n < 2) return; /* AVDTP signaling on our CID 0x70 */
     const uint8_t label = p[0] >> 4, msg = p[0] & 3, signal = p[1] & 0x3F;
+    if (msg == 0 && s->aborts) return;
     if (msg == 0) { /* command from the source */
         if (signal == 1) { const uint8_t r[4] = {1 << 2, 1 << 3 /* audio sink */, 2 << 2, 1 << 3}; s_av(s, label, 2, 1, r, 4); }
         else if (signal == 2 || signal == 12) {
@@ -283,7 +294,7 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
     else if (signal == 2) {                                                             /* configure the source */
         const uint8_t c[] = {1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, 0x21, 0x15, 2, 20};
         s_av(s, 3, 0, 3, c, sizeof c);
-    } else if (signal == 3) { const uint8_t q = 1 << 2; s_av(s, 4, 0, 6, &q, 1); }      /* open */
+    } else if (signal == 3) { const uint8_t q = 1 << 2; s_av(s, 4, 0, s->aborts ? 10 : 6, &q, 1); } /* open, or abort */
     else if (signal == 6) {                                                             /* media channel */
         const uint8_t c[4] = {0x19, 0, 0x71, 0};
         s_sig(s, 0x02, ++s->ident, c, 4);
@@ -436,6 +447,11 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
     g_aac_first = g_key_counter = g_suspend_once = g_sdp = g_ssp_skip = 0;
     s->w = w; s->allow_pairing = allow_pairing; s->role_switch = role_switch; s->sink_int = sink_int;
     s->wrong_key = wrong_key;
+    w->to_src.limit = g_silent_after;
+    s->aborts = g_aborts;
+    w->to_src.slow = g_slow;
+    w->t = g_slow ? 0u - 60000u : 3600000; /* the clock runs since boot, not since the connection, and wraps */
+    g_aborts = g_slow = 0;
     br_a2dp_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);
     memcpy(cfg.own_addr, A, 6); memcpy(cfg.peer_addr, B, 6);
@@ -551,6 +567,97 @@ void run_a2dp_tests(void)
     CHECK(br_a2dp_start(&a) == 1);
     run(&w, &a, &s, 1000);
     CHECK(s.starts == 3 && w.ev_streaming == 3 && br_a2dp_streaming(&a) && !w.ev_failed);
+    run(&w, &a, &s, 600000);
+    CHECK(w.ev_streaming == 3 && br_a2dp_streaming(&a) && !w.ev_failed); /* ... and goes on */
+    /* S7c: a suspended stream may rest for as long as it likes, but a START has to be answered within 60 s */
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    CHECK(br_a2dp_suspend(&a) == 1);
+    run(&w, &a, &s, 600000);
+    CHECK(w.ev_suspended == 1 && !w.ev_failed);
+    w.to_src.limit = w.to_src.tail;
+    CHECK(br_a2dp_start(&a) == 1);
+    run(&w, &a, &s, 59000);
+    CHECK(!w.ev_failed);
+    run(&w, &a, &s, 2000);
+    CHECK(w.ev_failed == 1 && w.ev_streaming == 1);
+    /* ... while an unanswered SUSPEND is left to the application, which flushes the link and tries again */
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    w.to_src.limit = w.to_src.tail;
+    CHECK(br_a2dp_suspend(&a) == 1);
+    run(&w, &a, &s, 70000);
+    CHECK(!w.ev_failed && br_a2dp_suspend(&a) == 1);
+    /* ... and START also fails if the sink accepts it, but has closed the media channel before that */
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    CHECK(br_a2dp_suspend(&a) == 1);
+    run(&w, &a, &s, 1000);
+    CHECK(br_a2dp_start(&a) == 1);
+    const uint8_t media_gone[] = {8, 0, 1, 0, 6, 0x55, 4, 0, 0x42, 0, 0x71, 0};
+    br_a2dp_rx(&a, 2, media_gone, sizeof media_gone);
+    run(&w, &a, &s, 70000);
+    CHECK(s.starts == 2 && w.ev_failed == 1 && w.ev_streaming == 1);
+    /* S7d: the sink goes silent after each of its messages in turn: the source gives up after 60 s at every step, with
+     * a saved key (sink passive, or opening AVDTP itself) and while pairing */
+    int before_stream = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+        int silent = 0;
+        for (g_silent_after = 1; g_silent_after < 100; ++g_silent_after) {
+            scenario(kind == 2, kind != 2, key, 0, kind == 1, 0, kind == 2, &w, &s, &a);
+            if (w.ev_streaming) break;
+            CHECK(!w.ev_failed); /* 20 s: too early to give up */
+            run(&w, &a, &s, 50000);
+            CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "stopped answering"));
+            ++silent;
+        }
+        CHECK(silent >= 20 && w.ev_streaming == 1);
+        if (kind == 0) before_stream = silent;
+    }
+    /* S7e: the sink closes (8), suspends (9) or aborts (10) the stream instead of answering our first START: also a rest,
+     * not a failure */
+    for (uint8_t signal = 8; signal <= 10; ++signal) {
+        g_silent_after = before_stream;
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        g_silent_after = 0;
+        const uint8_t cmd[] = {3, 0, 0x41, 0, 0x90, signal, 1 << 2};
+        br_a2dp_rx(&a, 2, cmd, sizeof cmd);
+        run(&w, &a, &s, 600000);
+        CHECK(w.ev_suspended == 1 && !w.ev_streaming && !w.ev_failed);
+    }
+    /* S7f: the sink configures the source, but aborts before the stream starts: our own DISCOVER after that needs an
+     * answer again */
+    g_aborts = 1;
+    scenario(0, 1, key, 0, 1, 0, 0, &w, &s, &a);
+    CHECK(w.ev_suspended == 1 && !w.ev_failed);
+    run(&w, &a, &s, 50000);
+    CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "stopped answering"));
+    /* S7g: 24 s per reply takes longer than a minute across the key chunks and channel setup. */
+    for (int trial = 0; trial < 4; ++trial) {
+        const int pair = trial & 1;
+        g_slow = 1;
+        g_aac_first = trial >= 2;
+        scenario(pair, !pair, key, 0, 0, 0, pair, &w, &s, &a);
+        for (int i = 0; i < 60; ++i) {
+            w.to_src.hold = 0;
+            run(&w, &a, &s, trial >= 2 ? 24000 : 11000);
+        }
+        CHECK(w.ev_streaming == 1 && !w.ev_failed);
+    }
+    /* S7h: the first pending response buys another minute. Repeating it cannot keep us waiting forever. */
+    g_slow = 1;
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    for (int i = 0; i < 60 && !a.sig.used; ++i) {
+        w.to_src.hold = 0;
+        run(&w, &a, &s, 3000);
+    }
+    CHECK(a.sig.used && !a.sig.dcid && !w.ev_failed);
+    w.to_src.hold = 1;
+    const uint8_t pending[] = {12, 0, 1, 0, 3, a.ident, 8, 0, 0, 0, 0x41, 0, 1, 0, 0, 0};
+    run(&w, &a, &s, 40000);
+    br_a2dp_rx(&a, 2, pending, sizeof pending);
+    run(&w, &a, &s, 40000);
+    CHECK(!w.ev_failed);
+    br_a2dp_rx(&a, 2, pending, sizeof pending);
+    run(&w, &a, &s, 21000);
+    CHECK(w.ev_failed == 1 && strstr(w.fail_reason, "stopped answering"));
     /* S8: the sink reads our SDP record first (in 24-byte pieces): A2DP Source over AVDTP 1.3, then streams */
     g_sdp = 1;
     scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);

@@ -78,6 +78,7 @@ typedef struct {
 typedef struct {
     uint16_t scid, dcid, peer_mtu;
     uint8_t used, incoming, cfg_in, cfg_out, up;
+    uint8_t connect_pending, config_pending;
 } br_a2dp_ch_t;
 
 typedef struct br_a2dp {
@@ -115,6 +116,10 @@ typedef struct br_a2dp {
     char peer_name[BR_A2DP_NAME_MAX + 1];
     /* AVRCP: a registered play-status notification waiting for the next change */
     uint8_t avrcp_notify, avrcp_notify_tid, avrcp_notify_subunit;
+    /* time limit for a sink that stops answering: the step we are at and since when. had_stream = the stream has run, or
+     * the sink closed it before that: it may rest from then on */
+    uint8_t had_stream, peer_key_header, progress;
+    uint32_t step, t_step;
 } br_a2dp_t;
 
 void br_a2dp_init(br_a2dp_t* a, const br_a2dp_cfg_t* cfg, const br_a2dp_io_t* io);

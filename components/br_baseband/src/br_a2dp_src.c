@@ -61,6 +61,8 @@ enum { AV_IDLE, AV_DISCOVER, AV_CAPS, AV_CONFIGURE, AV_OPEN, AV_CONFIGURED, AV_N
 #define INT_SEID 1
 #define AVCTP_CID 0x0044
 #define AVCTP_PID_AVRCP 0x110E
+#define ANSWER_MS 60000 /* twice the LMP response timeout (Core Vol 2 Part C 2.4.1), and the least a sink may take after
+                         * it answered an L2CAP request with "pending" (Vol 3 Part A 6.2.2) */
 
 static void a2_log(br_a2dp_t* a, const char* fmt, ...)
 {
@@ -459,6 +461,7 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             a->av_state = signal == SIG_SUSPEND ? AV_CONFIGURED : AV_IDLE;
             a->resuming = 0;
             a->resume_at = 0;  /* the sink paused: stay suspended until it or the application starts the stream */
+            a->had_stream = 1; /* ... however long that takes */
             if (a->l2_state == L2_STREAMING) a->l2_state = L2_SIGNALING;
             if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_SUSPENDED, NULL);
             avrcp_play_changed(a);
@@ -599,6 +602,7 @@ static void l2_progress(br_a2dp_t* a)
     if (a->av_state == AV_STREAMING && a->l2_state != L2_STREAMING && a->media.up) {
         a->l2_state = L2_STREAMING;
         a->resuming = 0;
+        a->had_stream = 1;
         a->stream.media_cid = a->media.dcid;
         a->stream.media_mtu = a->media.peer_mtu;
         a2_log(a, "AVDTP: streaming, media CID 0x%04X MTU %u", a->media.dcid, a->media.peer_mtu);
@@ -652,7 +656,8 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
             const uint16_t result = get16(d + 4);
             if (!c) continue;
             if (result == 0) { c->dcid = get16(d); ch_cfg_req(a, c->dcid); }
-            else if (result != 1) { a2_log(a, "L2CAP: connect refused %u", result); fail(a, "L2CAP connect refused"); }
+            else if (result == 1) c->connect_pending = 1;
+            else { a2_log(a, "L2CAP: connect refused %u", result); fail(a, "L2CAP connect refused"); }
         } else if (code == 0x04 && len >= 4) { /* configure request for one of our channels */
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d));
             for (size_t k = 4; c && k + 2 <= len;) {
@@ -667,7 +672,8 @@ static void l2_on_signaling(br_a2dp_t* a, const uint8_t* p, size_t n)
         } else if (code == 0x05 && len >= 6) { /* response to our configure request */
             br_a2dp_ch_t* c = ch_by_scid(a, get16(d));
             const uint16_t result = get16(d + 4);
-            if (c && result != 4) {  /* 4 = pending: the final response follows */
+            if (c && result == 4) c->config_pending = 1;
+            else if (c) {
                 c->cfg_out = result == 0;
                 if (!c->cfg_out) { a2_log(a, "L2CAP: configuration result %u", result); fail(a, "L2CAP configuration refused"); }
             }
@@ -972,7 +978,12 @@ static int ssp_on(br_a2dp_t* a, uint8_t op, uint8_t ext, uint8_t tid, const uint
         else a->ssp_state = SSP_PEER_KEY;
         return 1;
     }
-    if (op == OP_ENCAP_HEADER) { a->peer_key_len = 0; lmp_accept(a, tid, OP_ENCAP_HEADER); return 1; }
+    if (op == OP_ENCAP_HEADER) {
+        a->peer_key_header = 1;
+        a->peer_key_len = 0;
+        lmp_accept(a, tid, OP_ENCAP_HEADER);
+        return 1;
+    }
     if (op == OP_ENCAP_PAYLOAD && n >= 16) {
         if (a->peer_key_len + 16u <= 48u) { memcpy(a->peer_key + a->peer_key_len, p, 16); a->peer_key_len += 16; }
         lmp_accept(a, tid, OP_ENCAP_PAYLOAD);
@@ -1132,6 +1143,25 @@ static void lmp_on(br_a2dp_t* a, const uint8_t* d, size_t n)
 }
 
 /* ---- public API ------------------------------------------------------------------------------------------------- */
+/* Several replies can advance a single state. Count only the operation we are
+ * waiting for, so unrelated traffic and repeated pending replies buy no time. */
+static uint8_t setup_progress(const br_a2dp_t* a)
+{
+    if (a->l2_state == L2_OFF && a->ssp_state == SSP_IDLE && a->auth_state == AU_IDLE)
+        return a->setup_sent + a->peer_setup;
+    if (a->ssp_state == SSP_KEY_PL) return a->ssp_chunk;
+    if (a->ssp_state == SSP_PEER_KEY) return a->peer_key_header + a->peer_key_len / 16;
+    if (a->av_state == AV_CAPS) return a->sep_i;
+
+    const br_a2dp_ch_t* c;
+    if (a->l2_state == L2_SIG_CONNECTING || a->l2_state == L2_WAIT_SINK) c = &a->sig;
+    else if (a->l2_state == L2_MEDIA_CONNECTING) c = &a->media;
+    else return 0;
+    if (!c->used) return 0;
+    if (!c->dcid) return c->connect_pending;
+    return 2 + c->cfg_in + (c->cfg_out ? 2 : c->config_pending);
+}
+
 void br_a2dp_init(br_a2dp_t* a, const br_a2dp_cfg_t* cfg, const br_a2dp_io_t* io)
 {
     memset(a, 0, sizeof *a);
@@ -1179,6 +1209,21 @@ void br_a2dp_poll(br_a2dp_t* a)
 {
     if (a->failed) return;
     const uint32_t t = now(a);
+    /* Every step needs an answer from the sink. Only a stream that has run, or that the sink closed before that, may
+     * rest, unless we are waiting for an answer again (the application limits its SUSPEND itself). */
+    const uint32_t step = 1u << 16 | (uint32_t)a->ssp_state << 12 | (uint32_t)a->auth_state << 8 |
+                          (uint32_t)a->l2_state << 4 | a->av_state;
+    const int resting = a->had_stream && !a->resuming && (a->av_state == AV_IDLE || a->av_state == AV_CONFIGURED ||
+                                                          a->av_state == AV_STREAMING || a->av_state == AV_SUSPENDING);
+    const uint8_t progress = setup_progress(a);
+    if (step != a->step || resting || progress > a->progress) {
+        a->progress = progress;
+        a->step = step;
+        a->t_step = t;
+    } else if (t - a->t_step > ANSWER_MS) {
+        fail(a, "the sink stopped answering");
+        return;
+    }
     if (a->peer_setup && t - a->t_setup > 1000) {
         if (a->key_ok && a->auth_state == AU_IDLE) auth_start(a);
         else if (!a->key_ok && a->cfg.pair && a->ssp_state == SSP_IDLE) ssp_start(a);
