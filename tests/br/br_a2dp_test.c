@@ -688,6 +688,37 @@ void run_a2dp_tests(void)
             CHECK(q_pop(&w.to_sink, &r) && r.d[4] == ask[i][23] && r.d[6] == i + 1 && (r.n > 60) == (i >= 3));
         }
     }
+    /* S8c: SBC parameters that nobody can use, or that need more bitpool than ours. The sink goes silent once the
+     * signaling channel is up: our DISCOVER waits for the answer that the test gives. */
+    for (int kind = 0; kind < 3; ++kind) {
+        static const uint8_t set[][5] = { /* rate and mode; blocks, subbands, allocation; bitpool from, to; expected error */
+            {0x01, 0x15, 2, 20, 0xC3}, {0x31, 0x15, 2, 20, 0xC3}, {0x41, 0x15, 2, 20, 0xC4}, {0x20, 0x15, 2, 20, 0xC5},
+            {0x23, 0x15, 2, 20, 0xC5}, {0x21, 0x05, 2, 20, 0xDD}, {0x21, 0x35, 2, 20, 0xDD}, {0x21, 0x11, 2, 20, 0xC7},
+            {0x21, 0x1D, 2, 20, 0xC7}, {0x21, 0x14, 2, 20, 0xC9}, {0x21, 0x17, 2, 20, 0xC9}, {0x21, 0x15, 20, 19, 0xCD},
+            {0x21, 0x15, 21, 53, 0xCC}, {0x21, 0x15, 20, 53, 0} /* a maximum above ours does no harm */};
+        msg_t r;
+        for (g_silent_after = 10, a.sig.up = 0; !a.sig.up; ++g_silent_after) scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        g_silent_after = 0;
+        w.to_sink.head = w.to_sink.tail = 0;
+        for (size_t i = 0; kind == 0 && i < sizeof set / sizeof set[0]; ++i) {
+            const uint8_t q[] = {14, 0, 0x41, 0, 0x90, 3, 1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, set[i][0], set[i][1], set[i][2], set[i][3]};
+            br_a2dp_rx(&a, 2, q, sizeof q);
+            CHECK(q_pop(&w.to_sink, &r) && r.d[4] == (set[i][4] ? 0x93 : 0x92) && a.have_config == !set[i][4]);
+            CHECK(!set[i][4] || (r.n == 8 && r.d[6] == 7 && r.d[7] == set[i][4]));
+        }
+        if (kind == 0) continue;
+        /* a minimum above our maximum in its capabilities: we go on to its next endpoint, or say what is wrong */
+        const uint8_t seps[] = {6, 0, 0x41, 0, 2, 1, 1 << 2, 1 << 3, 2 << 2, 1 << 3};
+        uint8_t caps[] = {12, 0, 0x41, 0, 2, 2, 1, 0, 7, 6, 0, 0, 0xFF, 0xFF, 21, 53};
+        br_a2dp_rx(&a, 2, seps, sizeof seps);
+        CHECK(q_pop(&w.to_sink, &r) && r.d[5] == 2 && r.d[6] == 1 << 2);
+        br_a2dp_rx(&a, 2, caps, sizeof caps);
+        CHECK(q_pop(&w.to_sink, &r) && r.d[5] == 2 && r.d[6] == 2 << 2 && !w.ev_failed);
+        if (kind == 1) { caps[14] = 20; caps[15] = 10; } /* a maximum below its own minimum: we take the minimum */
+        br_a2dp_rx(&a, 2, caps, sizeof caps);
+        if (kind == 1) CHECK(q_pop(&w.to_sink, &r) && r.d[5] == 3 && r.d[6] == 2 << 2 && r.d[16] == 20 && r.d[17] == 20 && !w.ev_failed);
+        else CHECK(!q_pop(&w.to_sink, &r) && w.ev_failed == 1 && strstr(w.fail_reason, "bitpool"));
+    }
     /* S9: pairing messages out of order (a step left out, or the key sent again): refused, and no key is made */
     for (int skip = 1; skip <= 5; ++skip) {
         static const uint8_t refused[] = {63, 64, 65, 61, 62};

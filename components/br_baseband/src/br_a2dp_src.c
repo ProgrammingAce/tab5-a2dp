@@ -368,6 +368,19 @@ static int sbc_from_ie(const uint8_t* ie, size_t n, br_a2dp_stream_t* s)
     s->max_bitpool = ie[5];
     return 0;
 }
+/* An SBC configuration the sink chose: 0 if we can send that, else the error code for it (A2DP 5.1.3). */
+static uint8_t sbc_config_error(const br_a2dp_t* a, const uint8_t* ie)
+{
+    /* rate, channel mode, blocks, subbands, allocation: exactly one bit each */
+    static const uint8_t field[5][3] = {{2, 0xF0, 0xC3}, {2, 0x0F, 0xC5}, {3, 0xF0, 0xDD}, {3, 0x0C, 0xC7}, {3, 0x03, 0xC9}};
+    for (int i = 0; i < 5; ++i) {
+        const uint8_t v = ie[field[i][0]] & field[i][1];
+        if (!v || (v & (v - 1))) return field[i][2];
+    }
+    if (!(ie[2] & 0x30)) return 0xC4; /* 16 and 32 kHz are not on our list */
+    if (ie[5] < ie[4]) return 0xCD;
+    return ie[4] > a->cfg.max_bitpool ? 0xCC : 0; /* a maximum above ours does no harm: we stay below it */
+}
 /* Our choice for a sink capability: 44.1 kHz, joint, 16 blocks, 8 subbands, loudness when offered. */
 static void choose_config(br_a2dp_t* a, const uint8_t* cap)
 {
@@ -378,7 +391,7 @@ static void choose_config(br_a2dp_t* a, const uint8_t* cap)
     const uint8_t sb = (o1 & 0x04) ? 0x04 : 0x08;
     const uint8_t al = (o1 & 0x01) ? 0x01 : 0x02;
     uint8_t maxbp = cap[5] < a->cfg.max_bitpool ? cap[5] : a->cfg.max_bitpool;
-    if (maxbp < cap[4]) maxbp = cap[4];
+    if (maxbp < cap[4]) maxbp = cap[4]; /* the sink's own maximum is below its minimum, which is not above ours */
     const uint8_t ie[6] = {0x00, 0x00, (uint8_t)(f | m), (uint8_t)(b | sb | al), cap[4], maxbp};
     memcpy(a->config_ie, ie, 6);
     sbc_from_ie(ie, 6, &a->stream);
@@ -426,8 +439,9 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             size_t cl = 0;
             const uint8_t* codec = pn >= 2 ? find_cat(p + 2, pn - 2, CAT_CODEC, &cl) : NULL;
             if (pn < 2 || (p[0] >> 2) != INT_SEID) { const uint8_t e[2] = {0, 0x12}; av_send(a, label, AV_REJECT, signal, e, 2); return; }
-            if (a->have_config || !codec || cl < 6 || codec[1] != 0x00) {
-                const uint8_t e[2] = {CAT_CODEC, (uint8_t)(a->have_config ? 0x13 : 0x29)};
+            const uint8_t bad = !codec || cl < 6 || codec[1] != 0x00 ? 0x29 : sbc_config_error(a, codec);
+            if (a->have_config || bad) {
+                const uint8_t e[2] = {CAT_CODEC, (uint8_t)(a->have_config ? 0x13 : bad)};
                 av_send(a, label, AV_REJECT, signal, e, 2);
                 return;
             }
@@ -537,6 +551,18 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             }
             a->av_state = AV_FAIL;
             fail(a, "sink has no SBC");
+            return;
+        }
+        if (codec[4] > a->cfg.max_bitpool) {  /* more than we can send: is there another one? */
+            a2_log(a, "AVDTP: sink endpoint %u needs SBC bitpool %u, we send %u", a->sink_seid, codec[4], a->cfg.max_bitpool);
+            if (a->sep_i + 1u >= a->sep_n) {
+                a->av_state = AV_FAIL;
+                fail(a, "sink needs a higher SBC bitpool than we send");
+                return;
+            }
+            a->sink_seid = a->sep_cand[++a->sep_i];
+            const uint8_t s = (uint8_t)(a->sink_seid << 2);
+            av_cmd(a, SIG_GET_CAPS, &s, 1);
             return;
         }
         {   /* the sink's full capability list for this endpoint, for diagnosis */
