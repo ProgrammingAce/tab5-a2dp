@@ -172,18 +172,19 @@ static const uint16_t kSdpUuids[] = {0x110A, 0x0100, 0x0019, 0x1002, 0x110D};
 
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
-/* Data element header at p: returns the header length and sets *type and *len (0 = malformed). */
+/* Data element header at p: returns the header length and sets *type and *len (0 = malformed, or longer than the n bytes
+ * that are there: with 32 bits the callers' sums would wrap around). */
 static size_t sdp_de(const uint8_t* p, size_t n, uint8_t* type, size_t* len)
 {
     if (!n) return 0;
     *type = p[0] >> 3;
     const uint8_t sz = p[0] & 7u;
     if (*type == 0) { *len = 0; return 1; }
-    if (sz < 5) { *len = (size_t)1 << sz; return 1; }
+    if (sz < 5) { *len = (size_t)1 << sz; return *len <= n - 1 ? 1 : 0; }
     const size_t hb = sz == 5 ? 1 : sz == 6 ? 2 : 4;
     if (n < 1 + hb) return 0;
     *len = sz == 5 ? p[1] : sz == 6 ? be16(p + 1) : be32(p + 1);
-    return 1 + hb;
+    return *len <= n - 1 - hb ? 1 + hb : 0;
 }
 /* Sequence at p: calls fn for each element (pointer to its header, total size). Returns bytes used, 0 = malformed. */
 static size_t sdp_seq(const uint8_t* p, size_t n, const uint8_t** body, size_t* body_len)

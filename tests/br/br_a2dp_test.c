@@ -672,6 +672,22 @@ void run_a2dp_tests(void)
         CHECK(s.sdp_len == 2 + s.sdp_buf[1] && has_src && has_avdtp);
         CHECK(w.ev_streaming == 1 && !w.ev_failed);
     }
+    /* S8b: SDP requests with an element longer than the request (its length wraps around a 32-bit sum): no crash, no
+     * endless loop, and proper requests after them are answered */
+    {
+        static const uint8_t ask[][24] = { /* L2CAP length, CID, then the request; expected PDU of the answer last */
+            {22, 0, 0x43, 0, 4, 0, 1, 0, 17, 0, 1, 0, 1, 0xFF, 0xFF, 0x37, 0xFF, 0xFF, 0xFF, 0xFC, 0x0F, 0x10, 0, 1},
+            {17, 0, 0x43, 0, 2, 0, 2, 0, 12, 0x37, 0xFF, 0xFF, 0xFF, 0xFC, 0x19, 0x11, 0x0A, 0, 1, 0, 0, 0, 0, 1},
+            {19, 0, 0x43, 0, 4, 0, 3, 0, 14, 0, 1, 0, 1, 0xFF, 0xFF, 0x35, 5, 0x0F, 0xFF, 0xFF, 0xFF, 0xFB, 0, 5},
+            {19, 0, 0x43, 0, 4, 0, 4, 0, 14, 0, 1, 0, 1, 0xFF, 0xFF, 0x35, 5, 0x0A, 0, 0, 0xFF, 0xFF, 0, 5},
+            {18, 0, 0x43, 0, 4, 0, 5, 0, 13, 0, 1, 0, 1, 0xFF, 0xFF, 0x35, 5, 0x0A, 0, 0, 0xFF, 0xFF, 0, 5}};
+        msg_t r;
+        w.to_sink.head = w.to_sink.tail = 0;
+        for (int i = 0; i < 5; ++i) {
+            br_a2dp_rx(&a, 2, ask[i], 4u + ask[i][0]);
+            CHECK(q_pop(&w.to_sink, &r) && r.d[4] == ask[i][23] && r.d[6] == i + 1 && (r.n > 60) == (i >= 3));
+        }
+    }
     /* S9: pairing messages out of order (a step left out, or the key sent again): refused, and no key is made */
     for (int skip = 1; skip <= 5; ++skip) {
         static const uint8_t refused[] = {63, 64, 65, 61, 62};
