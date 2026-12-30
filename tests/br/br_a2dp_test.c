@@ -45,6 +45,8 @@ typedef struct {
     int enc_from; /* the sink's messages from this one on are encrypted (0 = none) */
     uint8_t kc[16];
     int ev_paired, ev_encrypted, ev_streaming, ev_failed, ev_name, ev_suspended, ev_remote;
+    int detached; /* 0x100 | reason code */
+    uint32_t t_paired;
     br_a2dp_remote_t remote;
     char name[64];
     uint8_t link_key[16];
@@ -67,6 +69,8 @@ static void io_event(void* c, int ev, const void* arg)
     world_t* w = c;
     if (ev == BR_A2DP_EV_PAIRED) { ++w->ev_paired; memcpy(w->link_key, arg, 16); }
     if (ev == BR_A2DP_EV_ENCRYPTED) ++w->ev_encrypted;
+    if (ev == BR_A2DP_EV_DETACHED) w->detached = 0x100 | *(const uint8_t*)arg;
+    if (ev == BR_A2DP_EV_PAIRED) w->t_paired = w->t;
     if (ev == BR_A2DP_EV_SUSPENDED) ++w->ev_suspended;
     if (ev == BR_A2DP_EV_REMOTE) { ++w->ev_remote; w->remote = *(const br_a2dp_remote_t*)arg; }
     if (ev == BR_A2DP_EV_NAME) { ++w->ev_name; snprintf(w->name, sizeof w->name, "%s", (const char*)arg); }
@@ -86,6 +90,14 @@ typedef struct {
     int aac_first;     /* SEID 1 is an AAC endpoint (the source must move on to SEID 2) */
     int aborts;        /* configures the source, then aborts, and doesn't answer the source's own commands */
     int key_counter;   /* answers key size 16 with its own proposal */
+    int ask_auth, ask_enc, ask_pair; /* its own au_rand, encryption_mode_req and io_capability_req: 49 = right after its
+                        * setup_complete, 12 = once the source has answered its au_rand, 11 or 15 = just before it answers the
+                        * source's au_rand or encryption_mode_req, as if they had crossed */
+    uint8_t ask_mode;  /* the encryption mode it asks for */
+    int asked_refused; /* the source's refusal of these: opcode << 8 | error code */
+    int no_auth;       /* refuses the source's au_rand (PDU not allowed) */
+    int conn_refusal;  /* refuses the connection with this error */
+    int proved, enc_tid; /* answered the source's au_rand; transaction ID of the start of encryption */
     int suspend_once;  /* suspends the stream once it started; then expects the source's START */
     int ssp_skip;      /* pairing out of order: leaves out its public key (1), the confirm (2) or the number (3), sends its
                         * key again after the confirm (4), or the last part of its key twice (5) */
@@ -178,6 +190,12 @@ static void s_dhkey_check(sink_t* s)
     s_lmp(s, 65, 1, eb, 16);
     br_ssp_f2(s->dh, 24, s->na, s->nb, 0x62746C6Bu, A, B, s->key);
     s->have_key = 1;
+}
+static void s_ask(sink_t* s, int op)
+{
+    if (s->ask_auth == op) { s->auth_central_sent = 1; rnd(s->rand_b, 16); s_lmp(s, 11, 1, s->rand_b, 16); }
+    if (s->ask_enc == op) s_lmp(s, 15, 1, &s->ask_mode, 1);
+    if (s->ask_pair == op) { const uint8_t r[3] = {3, 0, 4}; s_ext(s, 25, 1, r, 3); }
 }
 static void s_av_step(sink_t* s)
 {
@@ -326,11 +344,13 @@ static void sink_on(sink_t* s, const msg_t* m)
     } else if (op == 37) { const uint8_t v[5] = {8, 0x0A, 0, 0x3B, 0x2E}; s_lmp(s, 38, tid, v, 5); }
     else if (op == 39) { const uint8_t f[8] = {0xFF, 0xFF, 0x8F, 0xFE, 0xDB, 0xFF, 0x5B, 0x87}; s_lmp(s, 40, tid, f, 8); }
     else if (op == 51) {
+        if (s->conn_refusal) { const uint8_t r[2] = {51, (uint8_t)s->conn_refusal}; s_lmp(s, 4, tid, r, 2); return; }
         if (s->role_switch) {
             const uint8_t so[8] = {0}; s_lmp(s, 52, 1, so, 8);
             const uint8_t sw[4] = {0x22, 1, 0, 0}; s_lmp(s, 19, 1, sw, 4);
         } else {
             s_acc(s, tid, 51); s->host_conn_accepted = 1; s_lmp(s, 49, 1, NULL, 0);
+            s_ask(s, 49);
         }
     } else if (op == 4 && p[0] == 19) { /* our switch was refused: now accept the host connection */
         s_acc(s, 0, 51); s->host_conn_accepted = 1; s_lmp(s, 49, 1, NULL, 0);
@@ -382,7 +402,12 @@ static void sink_on(sink_t* s, const msg_t* m)
         CHECK(memcmp(ea, p, 16) == 0);
         s_acc(s, tid, 65);
         s_dhkey_check(s);
-    } else if (op == 11) { /* au_rand from the source: sink proves itself, then authenticates the source */
+    } else if (op == 4 && (p[0] == 11 || p[0] == 15)) s->asked_refused = p[0] << 8 | p[1];
+    else if (op == 127 && p[0] == 2) s->asked_refused = p[2] << 8 | p[3];
+    else if (op == 3 && p[0] == 15) { s->enc_tid = 1; CHECK(s->proved); }
+    else if (op == 11) { /* au_rand from the source: sink proves itself, then authenticates the source */
+        s_ask(s, 11);
+        if (s->no_auth) { const uint8_t r[2] = {11, 0x24}; s_lmp(s, 4, tid, r, 2); return; }
         if (s->wrong_key == 2) return;
         uint8_t sres[4];
         uint8_t k[16];
@@ -390,19 +415,24 @@ static void sink_on(sink_t* s, const msg_t* m)
         if (s->wrong_key) k[0] ^= 1;
         br_e1(k, p, B, sres, s->aco);
         s_lmp(s, 12, tid, sres, 4);
+        s->proved = 1;
         if (!s->auth_central_sent) { s->auth_central_sent = 1; rnd(s->rand_b, 16); s_lmp(s, 11, 1, s->rand_b, 16); }
     } else if (op == 12) { /* sres from the source for our rand_b */
         uint8_t sres[4], aco[12];
         br_e1(s->key, s->rand_b, A, sres, aco);
         CHECK(memcmp(sres, p, 4) == 0);
         memcpy(s->aco, aco, 12); /* most recent authentication */
+        s_ask(s, 12);
     } else if (op == 16 && s->key_counter && p[0] == 16) {
         const uint8_t sz = 10;
         s_lmp(s, 16, 1, &sz, 1); /* counter-proposal (a new transaction from the peripheral) */
         s->key_size = 10;
-    } else if (op == 15 || op == 16) s_acc(s, tid, op);
+        CHECK(tid == s->enc_tid);
+    } else if (op == 15) { s_ask(s, 15); s->enc_tid = tid; s_acc(s, tid, 15); }
+    else if (op == 16) { CHECK(tid == s->enc_tid); s_acc(s, tid, 16); }
     else if (op == 2) ++s->early_answers;
     else if (op == 17) {
+        CHECK(tid == s->enc_tid);
         uint8_t kc[16], ks[16];
         br_e3(s->key, p, s->aco, kc);
         br_e0_key_reduce(kc, s->key_size ? s->key_size : 16, ks);
@@ -418,6 +448,7 @@ static void sink_on(sink_t* s, const msg_t* m)
 }
 
 static int g_enc; /* sink_t.enc for the next scenario() */
+static int g_ask_auth, g_ask_enc, g_ask_pair, g_ask_mode = 1, g_no_auth, g_conn_refusal; /* and more of sink_t */
 static void run(world_t* w, br_a2dp_t* a, sink_t* s, uint32_t ms)
 {
     for (uint32_t step = 0; step < ms; step += 10) {
@@ -442,6 +473,10 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
 {
     memset(w, 0, sizeof *w);
     memset(s, 0, sizeof *s);
+    s->ask_auth = g_ask_auth; s->ask_enc = g_ask_enc; s->ask_pair = g_ask_pair; s->ask_mode = (uint8_t)g_ask_mode;
+    s->no_auth = g_no_auth; s->conn_refusal = g_conn_refusal;
+    g_ask_auth = g_ask_enc = g_ask_pair = g_no_auth = g_conn_refusal = 0;
+    g_ask_mode = 1;
     s->aac_first = g_aac_first; s->key_counter = g_key_counter; s->suspend_once = g_suspend_once; s->sdp_check = g_sdp;
     s->ssp_skip = g_ssp_skip;
     g_aac_first = g_key_counter = g_suspend_once = g_sdp = g_ssp_skip = 0;
@@ -682,6 +717,67 @@ void run_a2dp_tests(void)
         CHECK(s.ssp_refused == (refused[skip - 1] << 8 | 0x24));
         if (w.ev_paired || !w.ev_failed) fprintf(stderr, "S9 step %d: paired %d failed %d\n", skip, w.ev_paired, w.ev_failed);
     }
+    /* S10: requests that the sink sends on its own. It authenticates us and asks for encryption, before we do (0, 1: mode
+     * 2), without the authentication (2), while our au_rand is out (3), or while our own request is out (4); its au_rand
+     * crosses ours (5). It checks the keys, the transaction IDs, and that we authenticate it before we accept */
+    for (int k = 0; k < 6; ++k) {
+        static const struct { int auth, enc, refusal; } ask[] = {
+            {49, 12, 0}, {49, 12, 0}, {0, 49, 0}, {49, 11, 0}, {0, 15, 0x0F23}, {11, 0, 0x0B23}};
+        g_ask_auth = ask[k].auth; g_ask_enc = ask[k].enc;
+        g_ask_mode = k == 1 ? 2 : 1;
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        CHECK(s.asked_refused == ask[k].refusal && s.enc_tid == (k < 4) && s.proved);
+        CHECK(w.ev_encrypted == 1 && w.enc_mode == 1 && w.ev_streaming == 1 && s.started && !w.ev_failed);
+        if (!w.ev_streaming) fprintf(stderr, "S10 case %d failed: %s\n", k, w.fail_reason);
+        /* nobody switches encryption off, and there is nothing to switch on */
+        for (uint8_t mode = 0; mode < 2; ++mode) {
+            const uint8_t req[] = {15 << 1 | 1, mode};
+            br_a2dp_rx(&a, 3, req, sizeof req);
+            run(&w, &a, &s, 100);
+            CHECK(s.asked_refused == (mode ? 0x0F24 : 0x0F25) && w.enc_mode == 1 && br_a2dp_streaming(&a));
+        }
+        /* refusals that come too late: of the connection, and of our authentication, which ends it */
+        const uint8_t late[2][3] = {{4 << 1, 51, 0x0D}, {4 << 1, 11, 0x24}};
+        br_a2dp_rx(&a, 3, late[0], 3);
+        CHECK(!w.detached && !w.ev_failed);
+        br_a2dp_rx(&a, 3, late[1], 3);
+        run(&w, &a, &s, 1000);
+        CHECK(w.ev_failed == 1 && w.ev_encrypted == 1);
+    }
+    /* S10b: the same requests from a device without the link key. It never gets as far as encryption: after an
+     * authentication of its own it doesn't answer ours (0) or refuses it (1), without one it refuses ours (2), answers it
+     * wrong (3) or keeps asking instead (4), or it only refuses something (5: ours, 6: a request that we haven't sent).
+     * All of it ends after a minute at the latest */
+    for (int k = 0; k < 7; ++k) {
+        static const struct { int auth, enc, no_auth, wrong; uint8_t pdu[3]; const char* why; } dev[] = {
+            {49, 12, 0, 2, {15 << 1 | 1, 1, 0}, "stopped answering"}, {49, 12, 1, 2, {15 << 1 | 1, 1, 0}, "encryption refused"},
+            {0, 49, 1, 2, {15 << 1 | 1, 1, 0}, "encryption refused"}, {0, 49, 0, 1, {15 << 1 | 1, 1, 0}, "authentication failed"},
+            {0, 49, 0, 2, {15 << 1 | 1, 1, 0}, "stopped answering"}, {49, 0, 1, 2, {15 << 1 | 1, 1, 0}, "encryption refused"},
+            {49, 11, 0, 2, {4 << 1, 15, 0x24}, "encryption refused"}};
+        g_ask_auth = dev[k].auth; g_ask_enc = dev[k].enc; g_no_auth = dev[k].no_auth; g_enc = 1;
+        scenario(0, 1, key, 0, 1, dev[k].wrong, 1, &w, &s, &a);
+        for (int i = 0; i < 9 && !w.ev_failed; ++i) { br_a2dp_rx_plain(&a, 3, dev[k].pdu, k == 6 ? 3 : 2); run(&w, &a, &s, 5000); }
+        CHECK(!w.ev_encrypted && !w.enc_mode && !w.ev_paired);
+        CHECK(w.ev_failed == 1 && strstr(w.fail_reason, dev[k].why) && !w.ev_streaming && !a.sig.up && !a.avctp.used);
+    }
+    /* S10c: the sink starts pairing. We stay the initiator and send our own request at once, but only if the user wants to
+     * pair (0) and not with a saved key (1), whatever the user wants (2) */
+    for (int k = 0; k < 3; ++k) {
+        g_ask_pair = 49;
+        scenario(k != 1, k > 0, key, 0, 0, 0, 1, &w, &s, &a);
+        CHECK(s.asked_refused == (k ? 0x1918 : 0x1923) && w.ev_paired == !k && w.ev_streaming == 1 && !w.ev_failed);
+        CHECK(k || w.t_paired - 3600000 < 1000);
+    }
+    /* ... and without a key nothing gets paired or encrypted unless the user wants to pair (2) */
+    for (int k = 0; k < 3; ++k) {
+        *(k ? &g_ask_enc : &g_ask_pair) = 49;
+        scenario(k == 2, 0, NULL, 0, 0, 0, 1, &w, &s, &a);
+        CHECK(s.asked_refused == (k ? 0x0F24 : 0x1918) && w.ev_paired == (k == 2) && w.ev_encrypted == (k == 2) && w.ev_failed == (k < 2));
+    }
+    /* S10d: the sink refuses the connection: that's the end of it, like a detach */
+    g_conn_refusal = 0x0D;
+    scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+    CHECK(w.detached == 0x10D && !s.setup_seen && !w.ev_encrypted && !w.ev_failed);
     /* media frame */
     scenario(0, 1, key, 0, 1, 0, 0, &w, &s, &a);
     uint8_t f[128], sbc[35] = {0x9C};

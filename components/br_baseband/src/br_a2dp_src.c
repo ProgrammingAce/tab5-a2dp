@@ -848,7 +848,16 @@ static void enc_start(br_a2dp_t* a)
     br_e0_key_reduce(kc, a->key_size ? a->key_size : 16, a->kc);
     a->auth_state = AU_START_ENC;
     a->io.set_enc(a->io.ctx, 2, a->kc, a->cfg.own_addr); /* the sink encrypts its accept */
-    lmp(a, OP_START_ENC_REQ, 0, a->en_rand, 16);
+    lmp(a, OP_START_ENC_REQ, a->enc_tid, a->en_rand, 16);
+}
+
+/* Both sides want encryption: the key size is next. From the first request on it's all one transaction with the ID of
+ * that request (Core Vol 2 Part C 4.2.5). */
+static void enc_key_size(br_a2dp_t* a)
+{
+    a->auth_state = AU_KEY_SIZE;
+    const uint8_t sz = 16;
+    lmp(a, OP_ENC_KEY_SIZE_REQ, a->enc_tid, &sz, 1);
 }
 
 /* Returns 1 if consumed. */
@@ -856,10 +865,25 @@ static int auth_on(br_a2dp_t* a, uint8_t op, uint8_t tid, const uint8_t* p, size
 {
     if (op == OP_AU_RAND && n >= 16) {
         if (!a->key_ok) { lmp_reject(a, tid, OP_AU_RAND, 0x06); return 1; }
+        /* Both authenticate at once: only ours counts (Core Vol 2 Part C 2.5.1). With two the ACOs could differ. */
+        if (a->auth_state == AU_RAND) { lmp_reject(a, tid, OP_AU_RAND, 0x23); return 1; }
         uint8_t sres[4], aco[12];
         br_e1(a->cfg.link_key, p, a->cfg.own_addr, sres, aco);
         memcpy(a->aco, aco, 12); /* Kc uses the ACO of the most recent authentication */
         lmp(a, OP_SRES, tid, sres, 4);
+        return 1;
+    }
+    if (op == OP_ENC_MODE_REQ) {
+        /* The sink may ask for encryption (mode 1 or 2) before we do. We accept after our own authentication: it has to
+         * prove that it has the key, even if it has authenticated us (Core Vol 3 Part C 5.2.2.1.2). Once our own request
+         * is out, that one counts (2.5.1). Nobody switches encryption off. */
+        const uint8_t mode = n ? p[0] : 0;
+        const uint8_t err = mode != 1 && mode != 2 ? 0x25 : !a->key_ok || a->auth_state >= AU_ENCRYPTED ? 0x24 :
+                            a->auth_state > AU_RAND ? 0x23 : 0;
+        if (err) { lmp_reject(a, tid, OP_ENC_MODE_REQ, err); return 1; }
+        a->enc_asked = 1;
+        a->enc_tid = tid;
+        auth_start(a);
         return 1;
     }
     if (op == OP_SRES && a->auth_state == AU_RAND && n >= 4) {
@@ -872,15 +896,19 @@ static int auth_on(br_a2dp_t* a, uint8_t op, uint8_t tid, const uint8_t* p, size
             return 1;
         }
         memcpy(a->aco, aco, 12);
+        if (a->enc_asked) {
+            a2_log(a, "the sink asked for encryption");
+            lmp_accept(a, a->enc_tid, OP_ENC_MODE_REQ);
+            enc_key_size(a);
+            return 1;
+        }
         a->auth_state = AU_ENC_MODE;
         const uint8_t mode = 1;
         lmp(a, OP_ENC_MODE_REQ, 0, &mode, 1);
         return 1;
     }
     if (op == OP_ACCEPTED && n >= 1 && p[0] == OP_ENC_MODE_REQ && a->auth_state == AU_ENC_MODE) {
-        a->auth_state = AU_KEY_SIZE;
-        const uint8_t sz = 16;
-        lmp(a, OP_ENC_KEY_SIZE_REQ, 0, &sz, 1);
+        enc_key_size(a);
         return 1;
     }
     if (op == OP_ENC_KEY_SIZE_REQ) {
@@ -1084,6 +1112,14 @@ static void respond(br_a2dp_t* a, uint8_t op, uint8_t ext, uint8_t tid, const ui
             lmp_ext(a, EXT_FEATURES_RES, tid, r, 10);
             return;
         }
+        if (ext == EXT_IO_CAP_REQ) {
+            /* The sink starts pairing. Only if the user wants that, and we stay the initiator (4.2.7.1.1). */
+            const int pairing = a->cfg.pair && !a->key_ok;
+            const uint8_t r[3] = {OP_ESCAPE4, ext, pairing ? 0x23 : 0x18};
+            lmp_ext(a, EXT_NOT_ACCEPTED, tid, r, 3);
+            if (pairing) ssp_start(a);
+            return;
+        }
         if (ext == EXT_PING_REQ) { lmp_ext(a, EXT_PING_RES, tid, NULL, 0); return; }
         if (ext == EXT_ACCEPTED || ext == EXT_NOT_ACCEPTED || ext == EXT_FEATURES_RES || ext == EXT_PING_RES) return;
         { const uint8_t r[3] = {OP_ESCAPE4, ext, 0x19}; lmp_ext(a, EXT_NOT_ACCEPTED, tid, r, 3); }
@@ -1116,6 +1152,12 @@ static void lmp_on(br_a2dp_t* a, const uint8_t* d, size_t n)
         /* setup_complete only after the sink accepted host_connection_req (it may ask for a role switch first) */
         a->setup_sent = 1;
         lmp(a, OP_SETUP_COMPLETE, 0, NULL, 0);
+        return;
+    }
+    if (op == OP_NOT_ACCEPTED && pn >= 2 && p[0] == OP_HOST_CONN_REQ && !a->setup_sent) {
+        /* It doesn't want the connection, which has to end now (Core Vol 2 Part C 4.1.1): the same as a detach. */
+        a2_log(a, "sink refused the connection (error 0x%02X)", p[1]);
+        if (a->io.event) a->io.event(a->io.ctx, BR_A2DP_EV_DETACHED, &p[1]);
         return;
     }
     if (op == OP_SETUP_COMPLETE) {
