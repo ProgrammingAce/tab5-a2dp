@@ -70,7 +70,9 @@ static const uint8_t B[6] = {0xE0, 0xCD, 0x16, 0xBC, 0x58, 0xE4}; /* sink */
 
 typedef struct {
     world_t* w;
-    int allow_pairing, role_switch, sink_int, wrong_key;
+    int allow_pairing, role_switch;
+    int sink_int;      /* opens AVDTP itself: once the link is encrypted (1), or also right after the setup (2) */
+    int wrong_key;     /* has another key (1), or none and leaves the source's au_rand unanswered (2) */
     int aac_first;     /* SEID 1 is an AAC endpoint (the source must move on to SEID 2) */
     int key_counter;   /* answers key size 16 with its own proposal */
     int suspend_once;  /* suspends the stream once it started; then expects the source's START */
@@ -83,6 +85,7 @@ typedef struct {
     int sdp_in, sdp_out, sdp_sent, sdp_done, sdp_chunks;
     uint8_t sdp_buf[256];
     int sdp_len;
+    int blocked;       /* connection requests the source refused for security */
     uint8_t key[16];
     int have_key;
     /* SSP */
@@ -188,6 +191,8 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
                 s_sig(s, 0x03, ident, r, 8);
                 const uint8_t c[8] = {(uint8_t)scid, (uint8_t)(scid >> 8), 0, 0, 1, 2, 0xA0, 0x02};
                 s_sig(s, 0x04, ++s->ident, c, 8);
+            } else if (code == 0x03 && d[4]) { /* refused */
+                if (d[4] == 3) ++s->blocked;
             } else if (code == 0x03 && d[2] == 0x60) { /* our SDP channel */
                 s->sdp_src_cid = (uint16_t)(d[0] | d[1] << 8);
                 const uint8_t c[8] = {d[0], d[1], 0, 0, 1, 2, 0xA0, 0x02};
@@ -315,6 +320,11 @@ static void sink_on(sink_t* s, const msg_t* m)
     } else if (op == 49) {
         s->setup_seen = 1;
         if (!s->host_conn_accepted) s->setup_before_accept = 1;
+        if (s->sink_int == 2) { /* too early: SDP is open now, AVDTP and AVCTP only after encryption */
+            const uint8_t c[3][4] = {{0x01, 0, 0x60, 0}, {0x19, 0, 0x70, 0}, {0x17, 0, 0x72, 0}};
+            s->sdp_check = 1;
+            for (int i = 0; i < 3; ++i) s_sig(s, 0x02, ++s->ident, c[i], 4);
+        }
     } else if (op == 127 && p[0] == 25) { /* io_capability_req */
         if (!s->allow_pairing) { const uint8_t r[3] = {127, 25, 0x18}; s_ext(s, 2, tid, r, 3); return; }
         memcpy(s->iocap_a, p + 1, 3);
@@ -356,6 +366,7 @@ static void sink_on(sink_t* s, const msg_t* m)
         s_acc(s, tid, 65);
         s_dhkey_check(s);
     } else if (op == 11) { /* au_rand from the source: sink proves itself, then authenticates the source */
+        if (s->wrong_key == 2) return;
         uint8_t sres[4];
         uint8_t k[16];
         memcpy(k, s->key, 16);
@@ -380,7 +391,7 @@ static void sink_on(sink_t* s, const msg_t* m)
         CHECK(memcmp(ks, s->w->kc, 16) == 0);
         s->w->enc_rx_before_start = s->w->enc_mode == 2;
         s_acc(s, tid, 17);
-        if (s->sdp_check) { const uint8_t c[4] = {0x01, 0, 0x60, 0}; s_sig(s, 0x02, ++s->ident, c, 4); } /* SDP */
+        if (s->sdp_check && !s->sdp_src_cid) { const uint8_t c[4] = {0x01, 0, 0x60, 0}; s_sig(s, 0x02, ++s->ident, c, 4); } /* SDP */
         if (s->sink_int) { const uint8_t c[4] = {0x19, 0, 0x70, 0}; s_sig(s, 0x02, ++s->ident, c, 4); }
     }
 }
@@ -447,6 +458,23 @@ void run_a2dp_tests(void)
     /* S3: the sink has a different key -> authentication fails */
     scenario(0, 1, key, 0, 0, 1, 0, &w, &s, &a);
     CHECK(w.ev_failed && w.ev_encrypted == 0 && strstr(w.fail_reason, "authentication"));
+    { /* ... and it still can't open AVDTP afterwards */
+        const uint8_t c[4] = {0x19, 0, 0x70, 0};
+        s_sig(&s, 0x02, ++s.ident, c, 4);
+        run(&w, &a, &s, 100);
+        CHECK(s.blocked == 1 && !a.sig.used);
+    }
+    /* S3b: another device answers with the sink's address. It has no key, so it leaves au_rand unanswered and asks for
+     * AVDTP and AVCTP at once: both refused, and it gets no audio. SDP is open to everyone. */
+    scenario(0, 1, key, 0, 2, 2, 0, &w, &s, &a);
+    CHECK(s.blocked == 2 && s.sdp_done && w.enc_mode == 0);
+    CHECK(!w.ev_streaming && !br_a2dp_streaming(&a) && !a.sig.used && !a.avctp.used);
+    if (w.ev_streaming) fprintf(stderr, "S3b: streams without encryption\n");
+    /* S3c: the real sink asks too early, is refused, and asks again once the link is encrypted */
+    scenario(0, 1, key, 0, 2, 0, 0, &w, &s, &a);
+    CHECK(s.blocked == 2 && s.sdp_done && w.ev_encrypted == 1 && w.enc_mode == 1);
+    CHECK(w.ev_streaming == 1 && s.started && !w.ev_failed);
+    if (w.ev_failed) fprintf(stderr, "S3c failed: %s\n", w.fail_reason);
     /* S4: pairing refused (sink not in pairing mode) */
     scenario(1, 0, NULL, 0, 1, 0, 0, &w, &s, &a);
     CHECK(w.ev_failed && strstr(w.fail_reason, "pairing"));
