@@ -11,7 +11,7 @@ namespace a2dp_native {
 // minutes of 44.1 kHz and runs clean at 48 kHz (TROUBLESHOOTING.md §3.11). So the rate is learned per device:
 // start from a guess (48 kHz for known devices, else 44.1 kHz); after kRateStallLimit media stalls at one rate,
 // switch to the other one; if that one stalls as often too, the rate is not the cause: settle on the guess and stop
-// learning. kRateCleanUs of streaming without a stall forgives earlier stalls (a headset taken off, a fade).
+// learning. kRateCleanUs of streaming without a stall forgives earlier stalls (a headset taken off).
 //
 // Byte layout: bits 0-1 choice, bits 2-3 stalls counted at the current choice. A zero byte (older firmware's
 // padding) is "untested".
