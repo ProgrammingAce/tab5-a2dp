@@ -841,14 +841,19 @@ static bool fifo_push_locked(uint8_t type, uint8_t llid, const uint8_t *data, un
 	return true;
 }
 
-static bool fifo_push(uint8_t type, uint8_t llid, const uint8_t *data, unsigned len)
+/* A fragment of the host. Returns 0 when full, 1 when queued, 2 when its packet was given up and the fragment discarded. */
+static uint8_t fifo_push(uint8_t type, uint8_t llid, const uint8_t *data, unsigned len)
 {
-	if (!s_fifo_write_mu) return false;
+	if (!s_fifo_write_mu) return 0;
 	xSemaphoreTake(s_fifo_write_mu, portMAX_DELAY);
-	const bool ok = s_fifo_on && fifo_push_locked(type, llid, data, len);
-	if (ok) br_flow_host_queued(&s_host_l2, llid, data, len, esp_timer_get_time());
+	uint8_t done = 0;
+	if (s_fifo_on && br_flow_host_late(&s_host_l2, llid)) done = 2;
+	else if (s_fifo_on && fifo_push_locked(type, llid, data, len)) {
+		done = 1;
+		br_flow_host_queued(&s_host_l2, llid, data, len, esp_timer_get_time());
+	} else br_flow_host_full(&s_host_l2, llid, esp_timer_get_time());
 	xSemaphoreGive(s_fifo_write_mu);
-	return ok;
+	return done;
 }
 
 static void capture_media_packet(const uint8_t *pkt, unsigned len)
@@ -898,6 +903,7 @@ static void stream_task(void *unused)
 			}
 			s_sbc_r = s_sbc_r + fpp;
 			capture_media_packet(pkt, total);
+			br_flow_host_give_up(&s_host_l2);
 			for (unsigned off = 0; off < total; off += fl)
 				(void)fifo_push_locked(s_stream_dm1 ? BR_TYPE_DM1 : BR_TYPE_DH1, off ? 1u : 2u, pkt + off, total - off < fl ? total - off : fl);
 			xSemaphoreGive(s_fifo_write_mu);
@@ -930,6 +936,7 @@ static void stream_task(void *unused)
 			memcpy(r + 13 + f * SBC_BEEP_FRAME_BYTES, k_sbc_beep + ((frame + f) % SBC_BEEP_FRAMES) * SBC_BEEP_FRAME_BYTES,
 			       SBC_BEEP_FRAME_BYTES);
 		capture_media_packet(pkt, total);
+		br_flow_host_give_up(&s_host_l2);
 		for (unsigned off = 0; off < total; off += 27u)
 			(void)fifo_push_locked(BR_TYPE_DH1, off ? 1u : 2u, pkt + off, total - off < 27u ? total - off : 27u);
 		xSemaphoreGive(s_fifo_write_mu);
@@ -969,7 +976,7 @@ static void fifo_reset(bool on, uint8_t first_seqn)
 	s_tx_seqn = first_seqn & 1u; s_tx_inflight = 0; s_rx_arqn = 0;
 	s_rxv_state = 0; s_rx_acked_seqn = 0xFF;
 	br_flow_reset(&s_peer_flow);
-	s_host_l2.left = 0;
+	br_flow_host_give_up(&s_host_l2);
 	s_flow_stops = s_flow_goes = s_flow_blocked = 0;
 	s_fifo_tx = s_fifo_retx = s_fifo_acked = s_fifo_nomask = s_rx_nak = s_rx_ack = s_rx_hecfail = 0;
 	s_rx_verified = s_rx_verify_fail = s_rx_dup = s_rx_noreply = s_mask_us_max = s_mask_n = 0;
@@ -2083,14 +2090,15 @@ static void handle(const uint8_t *p, uint8_t plen)
 			out[0] = s_enc_on; out[1] = s_enc_rx; reply(sub, RL_OK, out, 2); break;
 		}
 		if (n >= 5 && a[0] == 19) {  /* 1.4.244 FIFO push: tag u16 (retry dedup, 0 = none), type u8 (3 DM1, 4 DH1),
-		                                LLID u8, data (DM1 <= 17, DH1 <= 27 bytes) */
+		                                LLID u8, data (DM1 <= 17, DH1 <= 27 bytes). Reply: 0 full, 1 queued, 2 discarded
+		                                (media went first: send the L2CAP packet again from its start); room, last tag */
 			const uint16_t tag = rd16(a + 1);
 			const uint8_t type = a[3], llid = a[4] & 3u;
-			bool ok = true;
+			uint8_t ok = 1;
 			if (!s_fifo_on || (type != BR_TYPE_DM1 && type != BR_TYPE_DH1) || !llid) { reply(sub, RL_ERR_PARAM, NULL, 0); break; }
 			if (!(tag && tag == s_fifo_last_tag)) {
 				ok = fifo_push(type, llid, a + 5, n - 5u);
-				if (ok) s_fifo_last_tag = tag;
+				if (ok == 1) s_fifo_last_tag = tag;
 			}
 			out[0] = ok; out[1] = (uint8_t)(FIFO_N - fifo_count()); wr16(out + 2, s_fifo_last_tag);
 			reply(sub, RL_OK, out, 4); break;

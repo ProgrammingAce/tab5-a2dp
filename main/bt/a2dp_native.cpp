@@ -380,8 +380,10 @@ Connq connq() {
     return q;
 }
 
-// One fragment into the C6 ACL FIFO (retried with the same tag: the C6 drops duplicates).
-bool fifo_push(uint8_t type, uint8_t llid, const uint8_t* d, size_t n) {
+// One fragment into the C6 ACL FIFO (retried with the same tag: the C6 drops duplicates). Cut: media went between this
+// fragment and the one before it, so the C6 discarded it.
+enum class Push { Full, Queued, Cut };
+Push fifo_push(uint8_t type, uint8_t llid, const uint8_t* d, size_t n) {
     char line[48 + 2 * 27 + 1];
     s->tag = static_cast<uint16_t>(s->tag % 65000 + 1);
     char h[2 * 27 + 1];
@@ -390,10 +392,10 @@ bool fifo_push(uint8_t type, uint8_t llid, const uint8_t* d, size_t n) {
     for (int i = 0; i < 200; ++i) {
         uint8_t r[8];
         size_t rn = sizeof r;
-        if (lab(line, r, &rn) == 0 && rn >= 1 && r[0]) return true;
+        if (lab(line, r, &rn) == 0 && rn >= 1 && r[0]) return r[0] == 2 ? Push::Cut : Push::Queued;
         vTaskDelay(pdMS_TO_TICKS(5));  // FIFO full
     }
-    return false;
+    return Push::Full;
 }
 
 // ---- engine I/O -------------------------------------------------------------------------------------------------
@@ -406,7 +408,17 @@ void io_send(void*, uint8_t llid, const uint8_t* d, size_t n) {
     }
     // DH1 (27 bytes, no FEC) or DM1 (17 bytes, 2/3 FEC) per l2_dm1 (console: a2dp dm1 <0|1>)
     const size_t frag = l2_dm1 ? 17 : 27;
-    for (size_t off = 0; off < n; off += frag) fifo_push(l2_dm1 ? 3 : 4, off ? 1 : 2, d + off, n - off < frag ? n - off : frag);
+    // The headphones drop a packet that isn't whole. So nothing more of it follows a fragment that found no room, and one
+    // that media cut in two is sent again.
+    Push done = Push::Cut;
+    for (int i = 0; done == Push::Cut && i < 3; ++i) {
+        done = Push::Queued;
+        for (size_t off = 0; off < n && done == Push::Queued; off += frag)
+            done = fifo_push(l2_dm1 ? 3 : 4, off ? 1 : 2, d + off, n - off < frag ? n - off : frag);
+    }
+    if (done != Push::Queued)
+        std::printf("A2DP L2CAP packet of %u bytes not sent: %s\n", static_cast<unsigned>(n),
+                    done == Push::Full ? "C6 queue full for 1 s" : "cut by media three times");
 }
 void io_set_enc(void*, int mode, const uint8_t kc[16], const uint8_t addr[6]) {
     char k[33], a[13], line[80];
