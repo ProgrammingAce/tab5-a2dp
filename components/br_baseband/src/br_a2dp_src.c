@@ -172,18 +172,19 @@ static const uint16_t kSdpUuids[] = {0x110A, 0x0100, 0x0019, 0x1002, 0x110D};
 
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint16_t be16(const uint8_t* p) { return (uint16_t)(p[0] << 8 | p[1]); }
-/* Data element header at p: returns the header length and sets *type and *len (0 = malformed). */
+/* Data element header at p: returns the header length and sets *type and *len (0 = malformed, or longer than the n bytes
+ * that are there: with 32 bits the callers' sums would wrap around). */
 static size_t sdp_de(const uint8_t* p, size_t n, uint8_t* type, size_t* len)
 {
     if (!n) return 0;
     *type = p[0] >> 3;
     const uint8_t sz = p[0] & 7u;
     if (*type == 0) { *len = 0; return 1; }
-    if (sz < 5) { *len = (size_t)1 << sz; return 1; }
+    if (sz < 5) { *len = (size_t)1 << sz; return *len <= n - 1 ? 1 : 0; }
     const size_t hb = sz == 5 ? 1 : sz == 6 ? 2 : 4;
     if (n < 1 + hb) return 0;
     *len = sz == 5 ? p[1] : sz == 6 ? be16(p + 1) : be32(p + 1);
-    return 1 + hb;
+    return *len <= n - 1 - hb ? 1 + hb : 0;
 }
 /* Sequence at p: calls fn for each element (pointer to its header, total size). Returns bytes used, 0 = malformed. */
 static size_t sdp_seq(const uint8_t* p, size_t n, const uint8_t** body, size_t* body_len)
@@ -367,21 +368,55 @@ static int sbc_from_ie(const uint8_t* ie, size_t n, br_a2dp_stream_t* s)
     s->max_bitpool = ie[5];
     return 0;
 }
-/* Our choice for a sink capability: 44.1 kHz, joint, 16 blocks, 8 subbands, loudness when offered. */
-static void choose_config(br_a2dp_t* a, const uint8_t* cap)
+/* The highest bitpool we can send with these parameters. */
+static int top_bitpool(const br_a2dp_t* a, const br_a2dp_stream_t* s)
 {
+    const int fits = br_sbc_max_bitpool(s, a->cfg.max_frame ? a->cfg.max_frame : 0xFFFF);
+    return fits < a->cfg.max_bitpool ? fits : a->cfg.max_bitpool;
+}
+/* An SBC configuration the sink chose: 0 if we can send that, else the error code for it (A2DP 5.1.3). */
+static uint8_t sbc_config_error(const br_a2dp_t* a, const uint8_t* ie)
+{
+    /* rate, channel mode, blocks, subbands, allocation: exactly one bit each */
+    static const uint8_t field[5][3] = {{2, 0xF0, 0xC3}, {2, 0x0F, 0xC5}, {3, 0xF0, 0xDD}, {3, 0x0C, 0xC7}, {3, 0x03, 0xC9}};
+    for (int i = 0; i < 5; ++i) {
+        const uint8_t v = ie[field[i][0]] & field[i][1];
+        if (!v || (v & (v - 1))) return field[i][2];
+    }
+    if (!(ie[2] & 0x30)) return 0xC4; /* 16 and 32 kHz are not on our list */
+    if (ie[5] < ie[4]) return 0xCD;
+    br_a2dp_stream_t s;
+    sbc_from_ie(ie, 6, &s);
+    return ie[4] > top_bitpool(a, &s) ? 0xCC : 0; /* a maximum above ours does no harm: we stay below it */
+}
+/* Our choice for a sink capability: 44.1 kHz, joint, 16 blocks, 8 subbands, loudness when offered. If the sink's lowest
+ * bitpool makes the frames too long like that, the next one it offers: fewer blocks, then 4 subbands, then another mode.
+ * Returns 0 if there is none. */
+static int choose_config(br_a2dp_t* a, const uint8_t* cap)
+{
+    static const uint8_t blocks[4] = {0x10, 0x20, 0x40, 0x80};
     const uint8_t o0 = cap[2], o1 = cap[3];
     const uint8_t f = (a->cfg.prefer_48k && (o0 & 0x10)) ? 0x10 : (o0 & 0x20) ? 0x20 : (o0 & 0x10) ? 0x10 : (o0 & 0x40) ? 0x40 : 0x80;
-    const uint8_t m = (o0 & 0x01) ? 0x01 : (o0 & 0x02) ? 0x02 : (o0 & 0x04) ? 0x04 : 0x08;
-    const uint8_t b = (o1 & 0x10) ? 0x10 : (o1 & 0x20) ? 0x20 : (o1 & 0x40) ? 0x40 : 0x80;
-    const uint8_t sb = (o1 & 0x04) ? 0x04 : 0x08;
     const uint8_t al = (o1 & 0x01) ? 0x01 : 0x02;
-    uint8_t maxbp = cap[5] < a->cfg.max_bitpool ? cap[5] : a->cfg.max_bitpool;
-    if (maxbp < cap[4]) maxbp = cap[4];
-    const uint8_t ie[6] = {0x00, 0x00, (uint8_t)(f | m), (uint8_t)(b | sb | al), cap[4], maxbp};
-    memcpy(a->config_ie, ie, 6);
-    sbc_from_ie(ie, 6, &a->stream);
-    a->have_config = 1;
+    /* a sink that offers nothing for a parameter gets the simplest value */
+    const uint8_t ms = (o0 & 0x0F) ? (o0 & 0x0F) : 0x08, bs = (o1 & 0xF0) ? (o1 & 0xF0) : 0x80, ss = (o1 & 0x0C) ? (o1 & 0x0C) : 0x08;
+    for (uint8_t m = 0x01; m <= 0x08; m = (uint8_t)(m << 1))
+        for (uint8_t sb = 0x04; sb <= 0x08; sb = (uint8_t)(sb << 1))
+            for (int i = 0; i < 4; ++i) {
+                if (!(ms & m) || !(ss & sb) || !(bs & blocks[i])) continue;
+                uint8_t ie[6] = {0x00, 0x00, (uint8_t)(f | m), (uint8_t)(blocks[i] | sb | al), cap[4], cap[5]};
+                br_a2dp_stream_t s = a->stream;
+                sbc_from_ie(ie, 6, &s);
+                const int top = top_bitpool(a, &s);
+                if (cap[4] > top) continue;
+                if (ie[5] > top) ie[5] = (uint8_t)top;
+                if (ie[5] < ie[4]) ie[5] = ie[4]; /* the sink's own maximum is below its minimum, which is not above ours */
+                memcpy(a->config_ie, ie, 6);
+                sbc_from_ie(ie, 6, &a->stream);
+                a->have_config = 1;
+                return 1;
+            }
+    return 0;
 }
 /* Service capabilities TLVs -> pointer to the media codec capability (len in *n) */
 static const uint8_t* find_cat(const uint8_t* p, size_t n, uint8_t cat, size_t* len)
@@ -425,8 +460,9 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             size_t cl = 0;
             const uint8_t* codec = pn >= 2 ? find_cat(p + 2, pn - 2, CAT_CODEC, &cl) : NULL;
             if (pn < 2 || (p[0] >> 2) != INT_SEID) { const uint8_t e[2] = {0, 0x12}; av_send(a, label, AV_REJECT, signal, e, 2); return; }
-            if (a->have_config || !codec || cl < 6 || codec[1] != 0x00) {
-                const uint8_t e[2] = {CAT_CODEC, (uint8_t)(a->have_config ? 0x13 : 0x29)};
+            const uint8_t bad = !codec || cl < 6 || codec[1] != 0x00 ? 0x29 : sbc_config_error(a, codec);
+            if (a->have_config || bad) {
+                const uint8_t e[2] = {CAT_CODEC, (uint8_t)(a->have_config ? 0x13 : bad)};
                 av_send(a, label, AV_REJECT, signal, e, 2);
                 return;
             }
@@ -538,6 +574,18 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             fail(a, "sink has no SBC");
             return;
         }
+        if (!choose_config(a, codec)) {  /* it needs more than we can send: is there another one? */
+            a2_log(a, "AVDTP: sink endpoint %u needs SBC bitpool %u, more than we can send", a->sink_seid, codec[4]);
+            if (a->sep_i + 1u >= a->sep_n) {
+                a->av_state = AV_FAIL;
+                fail(a, "sink needs a higher SBC bitpool than we send");
+                return;
+            }
+            a->sink_seid = a->sep_cand[++a->sep_i];
+            const uint8_t s = (uint8_t)(a->sink_seid << 2);
+            av_cmd(a, SIG_GET_CAPS, &s, 1);
+            return;
+        }
         {   /* the sink's full capability list for this endpoint, for diagnosis */
             char dump[2 * 40 + 1];
             const char* digits = "0123456789ABCDEF";
@@ -546,7 +594,6 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             dump[2 * dn] = 0;
             a2_log(a, "AVDTP: sink endpoint %u capabilities %s", a->sink_seid, dump);
         }
-        choose_config(a, codec);
         a->av_state = AV_CONFIGURE;
         uint8_t c[2 + 2 + 2 + 6];
         c[0] = (uint8_t)(a->sink_seid << 2); c[1] = INT_SEID << 2;
@@ -592,6 +639,14 @@ static void l2_progress(br_a2dp_t* a)
     if (a->av_state == AV_NEED_MEDIA && !a->media.used && !a->peer_int) {
         a->l2_state = L2_MEDIA_CONNECTING;
         ch_connect(a, &a->media, MEDIA_SCID);
+    }
+    if (a->media.up && a->l2_state != L2_STREAMING && (a->av_state == AV_NEED_MEDIA || a->av_state == AV_STREAMING) &&
+        BR_A2DP_MEDIA_HEADER + br_sbc_frame_bytes(&a->stream, a->stream.min_bitpool) > a->media.peer_mtu) {
+        /* known only now: the lowest bitpool we agreed on needs longer packets than the sink takes */
+        a2_log(a, "AVDTP: SBC bitpool %u doesn't fit the sink's MTU %u", a->stream.min_bitpool, a->media.peer_mtu);
+        a->av_state = AV_FAIL;
+        fail(a, "sink's MTU is too small for its SBC bitpool");
+        return;
     }
     if (a->media.up && a->av_state == AV_NEED_MEDIA) {
         a->l2_state = L2_STARTING;

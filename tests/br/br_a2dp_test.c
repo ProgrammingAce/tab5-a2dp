@@ -97,6 +97,8 @@ typedef struct {
     uint8_t sdp_buf[256];
     int sdp_len;
     int blocked;       /* connection requests the source refused for security */
+    const uint8_t* sbc; /* its SBC parameters: rates and modes; blocks, subbands, allocation; bitpool from, to */
+    int media_mtu;
     uint8_t key[16];
     int have_key;
     int enc;           /* what is unencrypted when encryption starts: all it sends from then on (1), only its accept
@@ -203,7 +205,8 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
                 if (!s->sig_src_cid) s->sig_src_cid = scid; else s->media_src_cid = scid;
                 const uint8_t r[8] = {(uint8_t)mine, 0, (uint8_t)scid, (uint8_t)(scid >> 8), 0, 0, 0, 0};
                 s_sig(s, 0x03, ident, r, 8);
-                const uint8_t c[8] = {(uint8_t)scid, (uint8_t)(scid >> 8), 0, 0, 1, 2, 0xA0, 0x02};
+                const int mtu = mine == 0x71 && s->media_mtu ? s->media_mtu : 672;
+                const uint8_t c[8] = {(uint8_t)scid, (uint8_t)(scid >> 8), 0, 0, 1, 2, (uint8_t)mtu, (uint8_t)(mtu >> 8)};
                 s_sig(s, 0x04, ++s->ident, c, 8);
             } else if (code == 0x03 && d[4]) { /* refused */
                 if (d[4] == 3) ++s->blocked;
@@ -222,7 +225,8 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
             } else if (code == 0x03) { /* response to our connect (sink as initiator) */
                 const uint16_t dcid = (uint16_t)(d[0] | d[1] << 8), scid = (uint16_t)(d[2] | d[3] << 8);
                 if (scid == 0x70) s->sig_src_cid = dcid; else s->media_src_cid = dcid;
-                const uint8_t c[8] = {(uint8_t)dcid, (uint8_t)(dcid >> 8), 0, 0, 1, 2, 0x20, 0x03};
+                const int mtu = scid != 0x70 && s->media_mtu ? s->media_mtu : 800;
+                const uint8_t c[8] = {(uint8_t)dcid, (uint8_t)(dcid >> 8), 0, 0, 1, 2, (uint8_t)mtu, (uint8_t)(mtu >> 8)};
                 s_sig(s, 0x04, ++s->ident, c, 8);
             } else if (code == 0x04) { /* source's configure request */
                 const uint16_t dcid = (uint16_t)(d[0] | d[1] << 8);
@@ -269,7 +273,8 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
         else if (signal == 2 || signal == 12) {
             const int seid = p[2] >> 2;
             if (seid >= 1 && seid <= 2) ++s->caps_asked[seid];
-            const uint8_t sbc[] = {1, 0, 7, 6, 0, 0, 0xFF, 0xFF, 2, 53, 4, 2, 2, 0};
+            uint8_t sbc[] = {1, 0, 7, 6, 0, 0, 0xFF, 0xFF, 2, 53, 4, 2, 2, 0};
+            if (s->sbc) memcpy(sbc + 6, s->sbc, 4);
             const uint8_t aac[] = {1, 0, 7, 8, 0, 2, 0x80, 0x01, 0x8C, 0x84, 0xE2, 0x00};
             if (s->aac_first && seid == 1) s_av(s, label, 2, signal, aac, sizeof aac);
             else s_av(s, label, 2, signal, sbc, sizeof sbc);
@@ -292,7 +297,8 @@ static void sink_l2_frame(sink_t* s, uint16_t cid, const uint8_t* p, size_t n)
     if (msg != 2) return;
     if (signal == 1) { const uint8_t q = 1 << 2; s_av(s, 2, 0, 2, &q, 1); }            /* get caps of the source */
     else if (signal == 2) {                                                             /* configure the source */
-        const uint8_t c[] = {1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, 0x21, 0x15, 2, 20};
+        uint8_t c[] = {1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, 0x21, 0x15, 2, 20};
+        if (s->sbc) memcpy(c + 8, s->sbc, 4);
         s_av(s, 3, 0, 3, c, sizeof c);
     } else if (signal == 3) { const uint8_t q = 1 << 2; s_av(s, 4, 0, s->aborts ? 10 : 6, &q, 1); } /* open, or abort */
     else if (signal == 6) {                                                             /* media channel */
@@ -436,6 +442,8 @@ static void run(world_t* w, br_a2dp_t* a, sink_t* s, uint32_t ms)
     }
 }
 
+static const uint8_t* g_sbc; /* sink_t.sbc and media_mtu for the next scenario() */
+static int g_media_mtu;
 static int g_aac_first, g_key_counter, g_suspend_once, g_sdp, g_ssp_skip; /* options for the next scenario() */
 static void scenario(int pair, int have_key, const uint8_t* key, int role_switch, int sink_int, int wrong_key,
                      int allow_pairing, world_t* w, sink_t* s, br_a2dp_t* a)
@@ -443,7 +451,8 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
     memset(w, 0, sizeof *w);
     memset(s, 0, sizeof *s);
     s->aac_first = g_aac_first; s->key_counter = g_key_counter; s->suspend_once = g_suspend_once; s->sdp_check = g_sdp;
-    s->ssp_skip = g_ssp_skip;
+    s->ssp_skip = g_ssp_skip; s->sbc = g_sbc; s->media_mtu = g_media_mtu;
+    g_sbc = NULL; g_media_mtu = 0;
     g_aac_first = g_key_counter = g_suspend_once = g_sdp = g_ssp_skip = 0;
     s->w = w; s->allow_pairing = allow_pairing; s->role_switch = role_switch; s->sink_int = sink_int;
     s->wrong_key = wrong_key;
@@ -458,6 +467,7 @@ static void scenario(int pair, int have_key, const uint8_t* key, int role_switch
     cfg.pair = (uint8_t)pair;
     if (have_key) { memcpy(cfg.link_key, key, 16); memcpy(s->key, key, 16); cfg.have_key = 1; s->have_key = 1; }
     cfg.max_bitpool = 20;
+    cfg.max_frame = 61;
     s->enc = g_enc;
     g_enc = 0;
     const br_a2dp_io_t io = {w, io_send, io_set_enc, io_rand, io_now, io_event};
@@ -671,6 +681,120 @@ void run_a2dp_tests(void)
         CHECK(s.sdp_done && s.sdp_chunks >= 3 && s.sdp_buf[0] == 0x35 && s.sdp_buf[2] == 0x35);
         CHECK(s.sdp_len == 2 + s.sdp_buf[1] && has_src && has_avdtp);
         CHECK(w.ev_streaming == 1 && !w.ev_failed);
+    }
+    /* S8b: SDP requests with an element longer than the request (its length wraps around a 32-bit sum): no crash, no
+     * endless loop, and proper requests after them are answered */
+    {
+        static const uint8_t ask[][24] = { /* L2CAP length, CID, then the request; expected PDU of the answer last */
+            {22, 0, 0x43, 0, 4, 0, 1, 0, 17, 0, 1, 0, 1, 0xFF, 0xFF, 0x37, 0xFF, 0xFF, 0xFF, 0xFC, 0x0F, 0x10, 0, 1},
+            {17, 0, 0x43, 0, 2, 0, 2, 0, 12, 0x37, 0xFF, 0xFF, 0xFF, 0xFC, 0x19, 0x11, 0x0A, 0, 1, 0, 0, 0, 0, 1},
+            {19, 0, 0x43, 0, 4, 0, 3, 0, 14, 0, 1, 0, 1, 0xFF, 0xFF, 0x35, 5, 0x0F, 0xFF, 0xFF, 0xFF, 0xFB, 0, 5},
+            {19, 0, 0x43, 0, 4, 0, 4, 0, 14, 0, 1, 0, 1, 0xFF, 0xFF, 0x35, 5, 0x0A, 0, 0, 0xFF, 0xFF, 0, 5},
+            {18, 0, 0x43, 0, 4, 0, 5, 0, 13, 0, 1, 0, 1, 0xFF, 0xFF, 0x35, 5, 0x0A, 0, 0, 0xFF, 0xFF, 0, 5}};
+        msg_t r;
+        w.to_sink.head = w.to_sink.tail = 0;
+        for (int i = 0; i < 5; ++i) {
+            br_a2dp_rx(&a, 2, ask[i], 4u + ask[i][0]);
+            CHECK(q_pop(&w.to_sink, &r) && r.d[4] == ask[i][23] && r.d[6] == i + 1 && (r.n > 60) == (i >= 3));
+        }
+    }
+    /* S8c: SBC parameters that nobody can use, or that need more bitpool than ours. The sink goes silent once the
+     * signaling channel is up: our DISCOVER waits for the answer that the test gives. */
+    for (int kind = 0; kind < 3; ++kind) {
+        static const uint8_t set[][5] = { /* rate and mode; blocks, subbands, allocation; bitpool from, to; expected error */
+            {0x01, 0x15, 2, 20, 0xC3}, {0x31, 0x15, 2, 20, 0xC3}, {0x41, 0x15, 2, 20, 0xC4}, {0x20, 0x15, 2, 20, 0xC5},
+            {0x23, 0x15, 2, 20, 0xC5}, {0x21, 0x05, 2, 20, 0xDD}, {0x21, 0x35, 2, 20, 0xDD}, {0x21, 0x11, 2, 20, 0xC7},
+            {0x21, 0x1D, 2, 20, 0xC7}, {0x21, 0x14, 2, 20, 0xC9}, {0x21, 0x17, 2, 20, 0xC9}, {0x21, 0x15, 20, 19, 0xCD},
+            {0x21, 0x15, 21, 53, 0xCC}, {0x21, 0x15, 20, 53, 0} /* a maximum above ours does no harm */,
+            {0x21, 0x15, 20, 20, 0} /* only one bitpool to choose from */,
+            /* dual channel: a frame of 61 bytes has room for bitpool 12 with 16 blocks and for 16 with 12 blocks */
+            {0x24, 0x15, 14, 20, 0xCC}, {0x24, 0x15, 13, 53, 0xCC}, {0x24, 0x15, 12, 53, 0}, {0x24, 0x25, 16, 20, 0},
+            {0x24, 0x25, 17, 20, 0xCC}};
+        msg_t r;
+        for (g_silent_after = 10, a.sig.up = 0; !a.sig.up; ++g_silent_after) scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        g_silent_after = 0;
+        w.to_sink.head = w.to_sink.tail = 0;
+        for (size_t i = 0; kind == 0 && i < sizeof set / sizeof set[0]; ++i) {
+            const uint8_t q[] = {14, 0, 0x41, 0, 0x90, 3, 1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, set[i][0], set[i][1], set[i][2], set[i][3]};
+            a.have_config = 0; /* with one we would refuse the next */
+            br_a2dp_rx(&a, 2, q, sizeof q);
+            CHECK(q_pop(&w.to_sink, &r) && r.d[4] == (set[i][4] ? 0x93 : 0x92) && a.have_config == !set[i][4]);
+            CHECK(!set[i][4] || (r.n == 8 && r.d[6] == 7 && r.d[7] == set[i][4]));
+        }
+        if (kind == 0) continue;
+        /* a minimum above our maximum in its capabilities: we go on to its next endpoint, or say what is wrong */
+        const uint8_t seps[] = {6, 0, 0x41, 0, 2, 1, 1 << 2, 1 << 3, 2 << 2, 1 << 3};
+        uint8_t caps[] = {12, 0, 0x41, 0, 2, 2, 1, 0, 7, 6, 0, 0, 0xFF, 0xFF, 21, 53};
+        br_a2dp_rx(&a, 2, seps, sizeof seps);
+        CHECK(q_pop(&w.to_sink, &r) && r.d[5] == 2 && r.d[6] == 1 << 2);
+        br_a2dp_rx(&a, 2, caps, sizeof caps);
+        CHECK(q_pop(&w.to_sink, &r) && r.d[5] == 2 && r.d[6] == 2 << 2 && !w.ev_failed);
+        if (kind == 1) { caps[14] = 20; caps[15] = 10; } /* a maximum below its own minimum: we take the minimum */
+        br_a2dp_rx(&a, 2, caps, sizeof caps);
+        if (kind == 1) CHECK(q_pop(&w.to_sink, &r) && r.d[5] == 3 && r.d[6] == 2 << 2 && r.d[16] == 20 && r.d[17] == 20 && !w.ev_failed);
+        else CHECK(!q_pop(&w.to_sink, &r) && w.ev_failed == 1 && strstr(w.fail_reason, "bitpool"));
+    }
+    /* S8d: every accepted configuration leaves a bitpool that is in the sink's range and fits a frame of 61 bytes. */
+    {
+        static br_a2dp_t fresh;
+        msg_t r;
+        int accepted = 0, refused = 0;
+        for (g_silent_after = 10, a.sig.up = 0; !a.sig.up; ++g_silent_after) scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        g_silent_after = 0;
+        const uint8_t seps[] = {4, 0, 0x41, 0, 2, 1, 1 << 2, 1 << 3};
+        w.to_sink.head = w.to_sink.tail = 0;
+        br_a2dp_rx(&a, 2, seps, sizeof seps); /* the source asks for the capabilities now */
+        fresh = a;
+        for (int set = 0; set < 2; ++set) /* 0: the sink's capabilities and our choice, 1: the sink configures us */
+            for (int modes = 1; modes < 16; ++modes)
+                for (int rest = 1; rest < 64; ++rest)
+                    for (int lo = 2; lo <= 21; ++lo) {
+                        const uint8_t o1 = (uint8_t)(rest << 2 | 1);
+                        if (!(o1 & 0xF0) || !(o1 & 0x0C)) continue;
+                        if (set && ((modes & (modes - 1)) || (o1 & 0xF0 & ((o1 & 0xF0) - 1)) || (o1 & 0x0C) == 0x0C)) continue;
+                        const uint8_t caps[] = {12, 0, 0x41, 0, 2, 2, 1, 0, 7, 6, 0, 0, (uint8_t)(0x20 | modes), o1, (uint8_t)lo, 53};
+                        const uint8_t conf[] = {14, 0, 0x41, 0, 0x90, 3, 1 << 2, 1 << 2, 1, 0, 7, 6, 0, 0, (uint8_t)(0x20 | modes), o1, (uint8_t)lo, 53};
+                        int possible = 0; /* is there any offered configuration that we can meet? */
+                        for (int mode = 0; mode < 4; ++mode)
+                            for (int b = 0; b < 4; ++b)
+                                for (int sb = 0; sb < 2; ++sb) {
+                                    br_a2dp_stream_t t = {0};
+                                    t.mode = (uint8_t)mode; t.blocks = (uint8_t)(4 + 4 * b); t.subbands = sb ? 8 : 4;
+                                    if ((modes & (8 >> mode)) && (o1 & (0x80 >> b)) && (o1 & (sb ? 4 : 8)))
+                                        possible |= lo <= 20 && br_sbc_frame_bytes(&t, lo) <= 61;
+                                }
+                        a = fresh;
+                        w.to_sink.head = w.to_sink.tail = 0;
+                        w.ev_failed = 0;
+                        if (set) br_a2dp_rx(&a, 2, conf, sizeof conf); else br_a2dp_rx(&a, 2, caps, sizeof caps);
+                        CHECK(a.have_config == possible && w.ev_failed == (!set && !possible));
+                        CHECK(q_pop(&w.to_sink, &r) == (set || possible));
+                        if (!a.have_config) { ++refused; continue; }
+                        ++accepted;
+                        const br_a2dp_stream_t* t = &a.stream;
+                        CHECK(t->min_bitpool == lo && t->max_bitpool >= lo && br_sbc_frame_bytes(t, lo) <= 61);
+                        CHECK((modes & (8 >> t->mode)) && (o1 & (0x100 >> t->blocks / 4)) && (o1 & (t->subbands == 8 ? 4 : 8)));
+                        if (!set) CHECK(t->max_bitpool <= 20 && br_sbc_frame_bytes(t, t->max_bitpool) <= 61 && r.d[17] == t->max_bitpool);
+                    }
+        CHECK(accepted > 1000 && refused > 100);
+        if (accepted <= 1000 || refused <= 100) fprintf(stderr, "S8d: %d accepted, %d refused\n", accepted, refused);
+        /* Dual channel from bitpool 14 on: 12 blocks instead of 16. A sink with only 16 blocks and 8 subbands gets a reason. */
+        static const uint8_t dual[4] = {0x24, 0xFF, 14, 53}, dual16[4] = {0x24, 0x15, 14, 53}, joint[4] = {0x21, 0x15, 20, 53};
+        g_sbc = dual;
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        CHECK(w.ev_streaming == 1 && w.stream.mode == 1 && w.stream.blocks == 12 && w.stream.subbands == 8 && w.stream.max_bitpool == 16);
+        g_sbc = dual16;
+        scenario(0, 1, key, 0, 0, 0, 0, &w, &s, &a);
+        CHECK(!w.ev_streaming && w.ev_failed == 1 && strstr(w.fail_reason, "bitpool"));
+        /* The sink's MTU comes later: bitpool 20 makes frames of 53 bytes, 66 with the headers. */
+        for (int sink = 0; sink < 2; ++sink)
+            for (int mtu = 65; mtu <= 66; ++mtu) {
+                g_sbc = joint;
+                g_media_mtu = mtu;
+                scenario(0, 1, key, 0, sink, 0, 0, &w, &s, &a);
+                CHECK(w.ev_streaming == (mtu == 66) && w.ev_failed == (mtu == 65) && (mtu == 66 || strstr(w.fail_reason, "MTU")));
+                CHECK(mtu == 65 || w.stream.media_mtu == 66);
+            }
     }
     /* S9: pairing messages out of order (a step left out, or the key sent again): refused, and no key is made */
     for (int skip = 1; skip <= 5; ++skip) {

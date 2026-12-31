@@ -1,6 +1,7 @@
 #include "bt/a2dp_native.h"
 #include "bt/a2dp_progress.h"
 #include "bt/a2dp_rate.h"
+#include "bt/a2dp_sbc.h"
 
 #include <algorithm>
 #include <atomic>
@@ -419,6 +420,12 @@ void io_set_enc(void*, int mode, const uint8_t kc[16], const uint8_t addr[6]) {
 }
 void io_random(void*, uint8_t* out, size_t n) { esp_fill_random(out, n); }
 uint32_t io_now(void*) { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+// SBC frames per media packet: the console's number, or fewer where the sink's MTU is small. The C6's beep has its own
+// frames of 35 bytes; ours are longest at the bitpool the adaptation goes up to.
+int frames_per_packet(bool beep) {
+    const br_a2dp_stream_t& st = s->stream;
+    return sbc_frames_per_packet(st, beep ? 35 : sbc_frame_bytes(st, sbc_bitpool(st, kStreamBitpool)), kFramesPerPacket);
+}
 void io_event(void*, int ev, const void* arg) {
     switch (ev) {
     case BR_A2DP_EV_LOG:
@@ -471,8 +478,8 @@ void io_event(void*, int ev, const void* arg) {
         lab(l2_dm1 ? "lab page dm1 1" : "lab page dm1 0");
         { char fl[32]; std::snprintf(fl, sizeof fl, "lab page frag %d", l2_frag); lab(fl); }
         char line[64];
-        if (s->beep) std::snprintf(line, sizeof line, "lab page stream 1 %04X %d 0", s->stream.media_cid, kFramesPerPacket);
-        else std::snprintf(line, sizeof line, "lab page stream 2 %04X %d 0", s->stream.media_cid, kFramesPerPacket);
+        if (s->beep) std::snprintf(line, sizeof line, "lab page stream 1 %04X %d 0", s->stream.media_cid, frames_per_packet(true));
+        else std::snprintf(line, sizeof line, "lab page stream 2 %04X %d 0", s->stream.media_cid, frames_per_packet(false));
         lab(line);
         last_pcm_us = esp_timer_get_time();
         s->state = State::Streaming;
@@ -584,7 +591,7 @@ void encoder_run() {
     SBC_Encoder_Init(&enc);
     // Start at the sink's negotiated floor. If the first large SBC packet is
     // lost, it remains the ARQ FIFO head and smaller frames cannot pass it.
-    enc.s16BitPool = std::max<int>(st.min_bitpool, std::min<int>(kMinBitpool, st.max_bitpool));
+    enc.s16BitPool = static_cast<SINT16>(sbc_bitpool(st, kMinBitpool));
     stream_bitpool = enc.s16BitPool;
     const int spf = st.blocks * st.subbands;  // samples per channel per frame (128)
     uint8_t frames[4][64];
@@ -602,8 +609,7 @@ void encoder_run() {
         const int64_t due = (esp_timer_get_time() - t0) * st.freq / spf * (1000000 + pace_ppm.load()) / 1000000 / 1000000 + 14;
         if (static_cast<int64_t>(made) >= due) { vTaskDelay(pdMS_TO_TICKS(4)); continue; }
         // adaptive bitpool: change only between batches (one frame length per push)
-        enc.s16BitPool = static_cast<SINT16>(std::max<int>(std::max<int>(st.min_bitpool, 2),
-                                                           std::min<int>(stream_bitpool.load(), st.max_bitpool)));
+        enc.s16BitPool = static_cast<SINT16>(sbc_bitpool(st, stream_bitpool.load()));
         int nf = 0;
         while (nf < 4 && static_cast<int64_t>(made) < due) {
             int16_t* pcm = enc.as16PcmBuffer;
@@ -959,6 +965,7 @@ void session_task(void*) {
     if (s->have_key) { std::memcpy(cfg.link_key, s->key, 16); cfg.have_key = 1; }
     cfg.pair = s->pair || !s->have_key;
     cfg.max_bitpool = kMaxBitpool;
+    cfg.max_frame = kSbcFrameMax;
     cfg.prefer_48k = rate48_mode < 0 ? rate_want48(saved_rate(s->peer), prefers_48k(s->peer)) : rate48_mode != 0;
     s->asked48 = cfg.prefer_48k;
     cfg.name = "Tab5";
@@ -1033,7 +1040,7 @@ void session_task(void*) {
                 char reset[40], stream[64];
                 std::snprintf(reset, sizeof reset, "lab page fiforeset 1 %u", q.next_seqn);
                 std::snprintf(stream, sizeof stream, "lab page stream 2 %04X %d 0", s->stream.media_cid,
-                              kFramesPerPacket);
+                              frames_per_packet(false));
                 if (lab(reset) == 0 && lab(stream) == 0) {
                     s->media_paused = false;
                     audio_recovering = false;
