@@ -1101,16 +1101,17 @@ void session_task(void*) {
             streamed = true;
             audio_stalled = false;  // running again
             const uint32_t missed = q.rx_noreply + q.rx_hecfail;
-            const bool stalled = audio_progress.stalled(esp_timer_get_time(), q.acked, q.head != q.tail, q.tx, missed);
-            if (stalled && audio_progress.dropout(q.tx, missed)) {
+            const int64_t progress_now = esp_timer_get_time();
+            const bool stalled = audio_progress.stalled(progress_now, q.acked, q.head != q.tail, q.tx, missed);
+            const bool dropout = stalled && audio_progress.dropout(q.tx, missed);
+            if (stalled && audio_progress.sit_out(progress_now, q.tx, missed)) {
                 // Out of range for a moment: leave the stream alone, it goes on with the next ACK. The C6 ends the
                 // link after 5 s without any reply.
-                std::printf("A2DP no reply from the headphones for 2 s: radio dropout, stream kept\n");
-                audio_progress.reset();
+                std::printf("A2DP few or no replies from the headphones for 2 s: radio dropout, stream kept\n");
             } else if (stalled) {
                 audio_stalled = true;
                 audio_recovering = auto_on && !user_stop;
-                set_status("audio stalled (no packet ACK for 2 s)");
+                set_status(dropout ? "audio stalled (radio too weak for 10 s)" : "audio stalled (no packet ACK for 2 s)");
                 std::printf("A2DP media stalled: acked %lu, queued %lu; retaining the Bluetooth link\n",
                             static_cast<unsigned long>(q.acked), static_cast<unsigned long>(q.tail - q.head));
                 if (q.have_flow) {
@@ -1157,8 +1158,8 @@ void session_task(void*) {
                 clean_us = 0;
                 clean_done = false;
                 // Rate learning: only stalls with music flowing count (an idle or suspended stream is not a verdict
-                // on the rate), and only when the rate in use is the automatic one.
-                if (rate48_mode < 0 && !s->beep && (tone_hz || sample_now - last_pcm_us < kIdleSuspendUs)) {
+                // on the rate), and only when the rate in use is the automatic one. A weak radio says nothing about it.
+                if (!dropout && rate48_mode < 0 && !s->beep && (tone_hz || sample_now - last_pcm_us < kIdleSuspendUs)) {
                     const bool got48 = s->stream.freq == 48000;
                     const uint8_t before = saved_rate(s->peer);
                     const uint8_t after = rate_on_stall(before, s->asked48, got48, &rate_switch);
@@ -1202,7 +1203,8 @@ void session_task(void*) {
                     }
                 }
                 std::printf("A2DP media paused; Bluetooth link retained, stale FIFO %s\n", flushed ? "flushed" : "pending");
-                set_status("connected; audio paused (headset stopped ACKing media)");
+                set_status(dropout ? "connected; audio paused (radio too weak)"
+                                   : "connected; audio paused (headset stopped ACKing media)");
             }
         } else audio_progress.reset();
         while (s->log_seen < q.count) {

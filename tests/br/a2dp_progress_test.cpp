@@ -65,5 +65,38 @@ int main() {
         assert(n.stalled(2050000, 0, true, 101640, gone ? 1640 : 31));
         assert(n.dropout(101640, gone ? 1640 : 31) == (gone == 1));
     }
+    // One round of the app every 50 ms, 40 slots each, with `missed` of them unanswered. Returns when the stream is given
+    // up, or -1 if it still isn't after `ms`. An ACK comes at `ack_ms`.
+    const auto give_up = [](int missed, int ack_ms, int ms, int* kept) {
+        a2dp_native::AudioProgress a;
+        uint32_t slots = 0xffff0000u, miss = 0xfffffff0u;
+        for (int t = 0; t <= ms; t += 50, slots += 40, miss += static_cast<uint32_t>(missed)) {
+            const int64_t now = 5000000 + int64_t(t) * 1000;
+            if (!a.stalled(now, t >= ack_ms ? 8 : 7, true, slots, miss)) continue;
+            if (!a.sit_out(now, slots, miss)) return t;
+            ++*kept;
+        }
+        return -1;
+    };
+    int kept = 0;
+    // Three of four replies missing for 30 minutes, and nothing gets through: that ends after 10 s.
+    assert(give_up(30, 1 << 30, 30 * 60 * 1000, &kept) == 10000 && kept == 4);
+    // The same with an ACK after 9 s: 10 s from there.
+    assert(give_up(30, 9000, 30 * 60 * 1000, &(kept = 0)) == 19000 && kept == 8);
+    // A dropout of 5 s that ends with an ACK is sat out, and nothing is given up in the 2 s after it.
+    assert(give_up(40, 5000, 6900, &(kept = 0)) == -1 && kept == 2);
+    // A headset that answers but takes no media isn't sat out at all, right after an ACK either.
+    assert(give_up(0, 1 << 30, 60000, &(kept = 0)) == 2000 && kept == 0);
+    assert(give_up(20, 1000, 60000, &(kept = 0)) == 3000 && kept == 0);
+    // Counters that restart begin a new window, but don't extend the 10 s.
+    {
+        a2dp_native::AudioProgress a;
+        int given_up = -1;
+        for (int t = 0; t <= 60000 && given_up < 0; t += 50) {
+            const uint32_t n = static_cast<uint32_t>(t % 3000) / 50 * 40;
+            if (a.stalled(int64_t(t) * 1000, 7, true, n, n) && !a.sit_out(int64_t(t) * 1000, n, n)) given_up = t;
+        }
+        assert(given_up >= 10000 && given_up <= 12000);
+    }
     std::puts("A2DP media progress: PASS");
 }
