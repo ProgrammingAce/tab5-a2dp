@@ -368,6 +368,12 @@ static int sbc_from_ie(const uint8_t* ie, size_t n, br_a2dp_stream_t* s)
     s->max_bitpool = ie[5];
     return 0;
 }
+/* The highest bitpool we can send with these parameters. */
+static int top_bitpool(const br_a2dp_t* a, const br_a2dp_stream_t* s)
+{
+    const int fits = br_sbc_max_bitpool(s, a->cfg.max_frame ? a->cfg.max_frame : 0xFFFF);
+    return fits < a->cfg.max_bitpool ? fits : a->cfg.max_bitpool;
+}
 /* An SBC configuration the sink chose: 0 if we can send that, else the error code for it (A2DP 5.1.3). */
 static uint8_t sbc_config_error(const br_a2dp_t* a, const uint8_t* ie)
 {
@@ -379,23 +385,38 @@ static uint8_t sbc_config_error(const br_a2dp_t* a, const uint8_t* ie)
     }
     if (!(ie[2] & 0x30)) return 0xC4; /* 16 and 32 kHz are not on our list */
     if (ie[5] < ie[4]) return 0xCD;
-    return ie[4] > a->cfg.max_bitpool ? 0xCC : 0; /* a maximum above ours does no harm: we stay below it */
+    br_a2dp_stream_t s;
+    sbc_from_ie(ie, 6, &s);
+    return ie[4] > top_bitpool(a, &s) ? 0xCC : 0; /* a maximum above ours does no harm: we stay below it */
 }
-/* Our choice for a sink capability: 44.1 kHz, joint, 16 blocks, 8 subbands, loudness when offered. */
-static void choose_config(br_a2dp_t* a, const uint8_t* cap)
+/* Our choice for a sink capability: 44.1 kHz, joint, 16 blocks, 8 subbands, loudness when offered. If the sink's lowest
+ * bitpool makes the frames too long like that, the next one it offers: fewer blocks, then 4 subbands, then another mode.
+ * Returns 0 if there is none. */
+static int choose_config(br_a2dp_t* a, const uint8_t* cap)
 {
+    static const uint8_t blocks[4] = {0x10, 0x20, 0x40, 0x80};
     const uint8_t o0 = cap[2], o1 = cap[3];
     const uint8_t f = (a->cfg.prefer_48k && (o0 & 0x10)) ? 0x10 : (o0 & 0x20) ? 0x20 : (o0 & 0x10) ? 0x10 : (o0 & 0x40) ? 0x40 : 0x80;
-    const uint8_t m = (o0 & 0x01) ? 0x01 : (o0 & 0x02) ? 0x02 : (o0 & 0x04) ? 0x04 : 0x08;
-    const uint8_t b = (o1 & 0x10) ? 0x10 : (o1 & 0x20) ? 0x20 : (o1 & 0x40) ? 0x40 : 0x80;
-    const uint8_t sb = (o1 & 0x04) ? 0x04 : 0x08;
     const uint8_t al = (o1 & 0x01) ? 0x01 : 0x02;
-    uint8_t maxbp = cap[5] < a->cfg.max_bitpool ? cap[5] : a->cfg.max_bitpool;
-    if (maxbp < cap[4]) maxbp = cap[4]; /* the sink's own maximum is below its minimum, which is not above ours */
-    const uint8_t ie[6] = {0x00, 0x00, (uint8_t)(f | m), (uint8_t)(b | sb | al), cap[4], maxbp};
-    memcpy(a->config_ie, ie, 6);
-    sbc_from_ie(ie, 6, &a->stream);
-    a->have_config = 1;
+    /* a sink that offers nothing for a parameter gets the simplest value */
+    const uint8_t ms = (o0 & 0x0F) ? (o0 & 0x0F) : 0x08, bs = (o1 & 0xF0) ? (o1 & 0xF0) : 0x80, ss = (o1 & 0x0C) ? (o1 & 0x0C) : 0x08;
+    for (uint8_t m = 0x01; m <= 0x08; m = (uint8_t)(m << 1))
+        for (uint8_t sb = 0x04; sb <= 0x08; sb = (uint8_t)(sb << 1))
+            for (int i = 0; i < 4; ++i) {
+                if (!(ms & m) || !(ss & sb) || !(bs & blocks[i])) continue;
+                uint8_t ie[6] = {0x00, 0x00, (uint8_t)(f | m), (uint8_t)(blocks[i] | sb | al), cap[4], cap[5]};
+                br_a2dp_stream_t s = a->stream;
+                sbc_from_ie(ie, 6, &s);
+                const int top = top_bitpool(a, &s);
+                if (cap[4] > top) continue;
+                if (ie[5] > top) ie[5] = (uint8_t)top;
+                if (ie[5] < ie[4]) ie[5] = ie[4]; /* the sink's own maximum is below its minimum, which is not above ours */
+                memcpy(a->config_ie, ie, 6);
+                sbc_from_ie(ie, 6, &a->stream);
+                a->have_config = 1;
+                return 1;
+            }
+    return 0;
 }
 /* Service capabilities TLVs -> pointer to the media codec capability (len in *n) */
 static const uint8_t* find_cat(const uint8_t* p, size_t n, uint8_t cat, size_t* len)
@@ -553,8 +574,8 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             fail(a, "sink has no SBC");
             return;
         }
-        if (codec[4] > a->cfg.max_bitpool) {  /* more than we can send: is there another one? */
-            a2_log(a, "AVDTP: sink endpoint %u needs SBC bitpool %u, we send %u", a->sink_seid, codec[4], a->cfg.max_bitpool);
+        if (!choose_config(a, codec)) {  /* it needs more than we can send: is there another one? */
+            a2_log(a, "AVDTP: sink endpoint %u needs SBC bitpool %u, more than we can send", a->sink_seid, codec[4]);
             if (a->sep_i + 1u >= a->sep_n) {
                 a->av_state = AV_FAIL;
                 fail(a, "sink needs a higher SBC bitpool than we send");
@@ -573,7 +594,6 @@ static void av_on_signal(br_a2dp_t* a, const uint8_t* m, size_t n)
             dump[2 * dn] = 0;
             a2_log(a, "AVDTP: sink endpoint %u capabilities %s", a->sink_seid, dump);
         }
-        choose_config(a, codec);
         a->av_state = AV_CONFIGURE;
         uint8_t c[2 + 2 + 2 + 6];
         c[0] = (uint8_t)(a->sink_seid << 2); c[1] = INT_SEID << 2;
@@ -619,6 +639,14 @@ static void l2_progress(br_a2dp_t* a)
     if (a->av_state == AV_NEED_MEDIA && !a->media.used && !a->peer_int) {
         a->l2_state = L2_MEDIA_CONNECTING;
         ch_connect(a, &a->media, MEDIA_SCID);
+    }
+    if (a->media.up && a->l2_state != L2_STREAMING && (a->av_state == AV_NEED_MEDIA || a->av_state == AV_STREAMING) &&
+        BR_A2DP_MEDIA_HEADER + br_sbc_frame_bytes(&a->stream, a->stream.min_bitpool) > a->media.peer_mtu) {
+        /* known only now: the lowest bitpool we agreed on needs longer packets than the sink takes */
+        a2_log(a, "AVDTP: SBC bitpool %u doesn't fit the sink's MTU %u", a->stream.min_bitpool, a->media.peer_mtu);
+        a->av_state = AV_FAIL;
+        fail(a, "sink's MTU is too small for its SBC bitpool");
+        return;
     }
     if (a->media.up && a->av_state == AV_NEED_MEDIA) {
         a->l2_state = L2_STARTING;

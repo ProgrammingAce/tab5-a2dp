@@ -965,6 +965,7 @@ void session_task(void*) {
     if (s->have_key) { std::memcpy(cfg.link_key, s->key, 16); cfg.have_key = 1; }
     cfg.pair = s->pair || !s->have_key;
     cfg.max_bitpool = kMaxBitpool;
+    cfg.max_frame = kSbcFrameMax;
     cfg.prefer_48k = rate48_mode < 0 ? rate_want48(saved_rate(s->peer), prefers_48k(s->peer)) : rate48_mode != 0;
     s->asked48 = cfg.prefer_48k;
     cfg.name = "Tab5";

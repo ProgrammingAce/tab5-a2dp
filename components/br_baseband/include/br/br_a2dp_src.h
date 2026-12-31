@@ -48,6 +48,22 @@ typedef struct {
     uint8_t min_bitpool, max_bitpool;
 } br_a2dp_stream_t;
 
+/* Bytes of one SBC frame (A2DP 12.9): header, scale factors, then the samples. Dual channel spends the bitpool twice. */
+static inline int br_sbc_frame_bytes(const br_a2dp_stream_t* s, int bitpool)
+{
+    return 4 + s->subbands * (s->mode == 0 ? 1 : 2) / 2 +
+           ((s->mode == 3 ? s->subbands : 0) + s->blocks * bitpool * (s->mode == 1 ? 2 : 1) + 7) / 8;
+}
+/* The largest bitpool whose frame has at most `bytes` bytes, but not less than 2, the smallest there is. A subband takes
+ * 16 bits per channel at most: with more to give away than that, SBC_Encoder() never returns. */
+static inline int br_sbc_max_bitpool(const br_a2dp_stream_t* s, int bytes)
+{
+    int bitpool = s->subbands * (s->mode < 2 ? 16 : 32);
+    while (bitpool > 2 && br_sbc_frame_bytes(s, bitpool) > bytes) --bitpool;
+    return bitpool;
+}
+#define BR_A2DP_MEDIA_HEADER 13 /* RTP header (12 bytes) and SBC payload header (1) in every media packet */
+
 typedef struct {
     void* ctx;
     /* llid 3: one LMP PDU (<= 17 bytes, send as DM1). llid 2: one whole L2CAP frame (4-byte header + payload);
@@ -67,6 +83,8 @@ typedef struct {
     uint8_t have_key;     /* authenticate with link_key */
     uint8_t pair;         /* no key (or it was refused): run SSP Just Works first */
     uint8_t max_bitpool;  /* our SEP and the configuration we choose stay <= this (link budget) */
+    uint8_t max_frame;    /* the longest SBC frame we can send, bytes (0: any). A configuration whose lowest bitpool
+                           * needs a longer one is neither chosen nor accepted */
     uint16_t avdtp_passive_ms; /* let the sink open AVDTP itself first (default 1500) */
     uint8_t prefer_48k;   /* choose 48 kHz when the sink offers it (default 44.1 kHz) */
     const char* name;     /* LMP_name_res (default "Tab5") */
